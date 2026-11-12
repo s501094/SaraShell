@@ -15,6 +15,7 @@ import (
 	"github.com/s501094/sara/internal/history"
 	"github.com/s501094/sara/internal/line"
 	"github.com/s501094/sara/internal/shell"
+	"github.com/s501094/sara/internal/theme"
 )
 
 func main() {
@@ -55,11 +56,18 @@ func interactive(sh *shell.Shell) {
 	sh.History = hist
 	sh.SourceRC()
 
+	// Highlight with the user's fish colors (NO_COLOR turns it off).
+	if os.Getenv("NO_COLOR") == "" {
+		sh.Theme = theme.LoadFish()
+	}
+
 	ed := line.New()
 	ed.Complete = sh.Complete
 	ed.History = hist
+	ed.Highlight = sh.Highlight
 	for !sh.Exited {
 		sh.ReapJobs()
+		sh.RefreshCommands()
 		input, err := ed.ReadLine(sh.Prompt())
 		switch {
 		case errors.Is(err, line.ErrInterrupt):

@@ -48,10 +48,17 @@ echo 'pwd' | ./sara    # script from stdin
 - Terminal modes are restored after every program, so a crashed TUI app
   can't leave the prompt broken
 
-## Roadmap
+## Stage 3 — Fish-like (in progress)
 
-- **Stage 3 — Fish-like:** syntax highlighting, autosuggestions, richer
-  completions, scripting (`if`/`for`/`function`), git-aware prompt
+- ✅ **Syntax highlighting as you type, using your fish colors.** sara reads
+  the `fish_color_*` universal variables from `~/.config/fish/fish_variables`,
+  so changing colors in fish (`fish_config`, `set -U fish_color_command ...`)
+  changes them in sara too. Unknown commands show in `fish_color_error`,
+  existing paths are underlined. Set `NO_COLOR=1` to turn it off.
+- Command lookups use an index of `$PATH` built in the background, so
+  highlighting stays instant even with slow `/mnt/c` directories under WSL.
+- ⬜ autosuggestions, richer completions, scripting (`if`/`for`/`function`),
+  git-aware prompt
 
 ## Layout
 
@@ -62,5 +69,6 @@ internal/parser/   tokens -> lists of && / || chains of pipelines
 internal/shell/    execution, jobs, expansion/globbing, builtins, completion
 internal/line/     raw-mode line editor, history search
 internal/history/  persistent history file
+internal/theme/    fish color variables -> ANSI
 legacy/            original Python version
 ```

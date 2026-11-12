@@ -25,8 +25,9 @@ var ErrInterrupt = errors.New("interrupt")
 type Completer func(before string) (start int, cands []string)
 
 type Editor struct {
-	Complete Completer
-	History  *history.History // may be nil
+	Complete  Completer
+	Highlight func(line string) string // adds colors; must not change visible text
+	History   *history.History         // may be nil
 
 	in  *bufio.Reader
 	out *bufio.Writer
@@ -386,7 +387,11 @@ func (e *Editor) refresh() {
 	}
 	e.out.WriteString("\r\x1b[J")
 	e.out.WriteString(e.prompt)
-	e.out.WriteString(string(e.buf))
+	if e.Highlight != nil {
+		e.out.WriteString(e.Highlight(string(e.buf)))
+	} else {
+		e.out.WriteString(string(e.buf))
+	}
 
 	total := e.promptW + len(e.buf)
 	if total > 0 && total%w == 0 {

@@ -17,6 +17,7 @@ import (
 	"github.com/s501094/sara/internal/history"
 	"github.com/s501094/sara/internal/lexer"
 	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/sara/internal/theme"
 )
 
 const (
@@ -49,7 +50,8 @@ type Shell struct {
 	userName    string
 	hostName    string
 	stderr      io.Writer
-	pathCache   pathCache
+	cmds        cmdIndex
+	Theme       *theme.Theme // nil disables highlighting
 }
 
 func New() *Shell {

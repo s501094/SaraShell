@@ -14,14 +14,6 @@ var subcommands = map[string][]string{
 	"go":     {"build", "doc", "env", "fmt", "get", "install", "mod", "run", "test", "vet"},
 }
 
-// pathCache holds directory listings for $PATH. Listings are read lazily on
-// the first completion, never at startup: under WSL $PATH includes /mnt/c
-// directories that are slow to scan.
-type pathCache struct {
-	path string
-	dirs map[string][]string
-}
-
 // Complete implements line.Completer.
 func (s *Shell) Complete(before string) (int, []string) {
 	start := wordStart(before)
@@ -66,28 +58,12 @@ func (s *Shell) commandCandidates(prefix string) []string {
 			seen[a] = true
 		}
 	}
-	path := os.Getenv("PATH")
-	if s.pathCache.path != path || s.pathCache.dirs == nil {
-		s.pathCache = pathCache{path: path, dirs: map[string][]string{}}
-	}
-	for _, dir := range filepath.SplitList(path) {
-		names, ok := s.pathCache.dirs[dir]
-		if !ok {
-			entries, _ := os.ReadDir(dir)
-			names = make([]string, 0, len(entries))
-			for _, e := range entries {
-				names = append(names, e.Name())
-			}
-			s.pathCache.dirs[dir] = names
-		}
-		for _, n := range names {
-			if seen[n] || !strings.HasPrefix(n, prefix) {
-				continue
-			}
-			// Only stat names that matched, keeping completion fast.
-			if fi, err := os.Stat(filepath.Join(dir, n)); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-				seen[n] = true
-			}
+	// First Tab may have to wait for the background index to finish.
+	s.cmds.ensure(os.Getenv("PATH"), 0)
+	s.cmds.wait()
+	for n, full := range s.cmds.withPrefix(prefix) {
+		if !seen[n] && s.cmds.isExec(full) {
+			seen[n] = true
 		}
 	}
 	out := make([]string, 0, len(seen))
