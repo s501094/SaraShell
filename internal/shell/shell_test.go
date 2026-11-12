@@ -191,3 +191,162 @@ func TestComplete(t *testing.T) {
 		t.Errorf("command completion for ech = %v", cmds)
 	}
 }
+
+// ---- Stage 2 ----
+
+func TestEmptyVarVanishes(t *testing.T) {
+	s := New()
+	out, _, _ := run(t, s, `printf '[%s]' a $SARA_UNSET_VAR b "$SARA_UNSET_VAR"`)
+	if out != "[a][b][]" {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestSequenceAndOr(t *testing.T) {
+	s := New()
+	cases := map[string]string{
+		`echo a; echo b`:                    "a\nb\n",
+		`true && echo yes`:                  "yes\n",
+		`false && echo yes`:                 "",
+		`false || echo fallback`:            "fallback\n",
+		`true || echo no`:                   "",
+		`false && echo a || echo b`:         "b\n",
+		`echo 1 && false || echo 2; echo 3`: "1\n2\n3\n",
+	}
+	for line, want := range cases {
+		if out, _, _ := run(t, s, line); out != want {
+			t.Errorf("%q: got %q want %q", line, out, want)
+		}
+	}
+}
+
+func TestExpansionIsPerCommand(t *testing.T) {
+	s := New()
+	t.Cleanup(func() { os.Unsetenv("SARA_SEQ") })
+	out, _, _ := run(t, s, `export SARA_SEQ=one; echo $SARA_SEQ; false; echo $?`)
+	if out != "one\n1\n" {
+		t.Fatalf("got %q", out)
+	}
+}
+
+func TestGlob(t *testing.T) {
+	dir := inTempDir(t)
+	for _, f := range []string{"a.go", "b.go", "c.txt", ".hidden.go", "sub/d.go", "sub/deep/e.go", "My File.go"} {
+		os.MkdirAll(filepath.Join(dir, filepath.Dir(f)), 0o755)
+		os.WriteFile(filepath.Join(dir, f), nil, 0o644)
+	}
+	s := New()
+	run(t, s, "cd "+dir)
+	cases := map[string]string{
+		`echo *.go`:       "My File.go a.go b.go\n",
+		`echo ?.go`:       "a.go b.go\n",
+		`echo [ab].go`:    "a.go b.go\n",
+		`echo .*.go`:      ".hidden.go\n",
+		`echo "*.go"`:     "*.go\n",
+		`echo \*.go`:      "*.go\n",
+		`echo *.nope`:     "*.nope\n",
+		`echo sub/*.go`:   "sub/d.go\n",
+		`echo */`:         "sub/\n",
+		`echo **/*.go`:    "My File.go a.go b.go sub/d.go sub/deep/e.go\n",
+		`echo "$PWD"/c.*`: dir + "/c.txt\n",
+	}
+	for line, want := range cases {
+		if out, _, _ := run(t, s, line); out != want {
+			t.Errorf("%q: got %q want %q", line, out, want)
+		}
+	}
+	// A filename with a space stays one argument.
+	out, _, _ := run(t, s, `printf '[%s]' My*`)
+	if out != "[My File.go]" {
+		t.Errorf("glob with space: %q", out)
+	}
+}
+
+func TestAlias(t *testing.T) {
+	s := New()
+	run(t, s, `alias hi='echo hello'`)
+	run(t, s, `alias hey='hi there'`) // alias of an alias
+	cases := map[string]string{
+		`hi`:                        "hello\n",
+		`hi world`:                  "hello world\n",
+		`hey`:                       "hello there\n",
+		`true && hi`:                "hello\n",
+		`echo x | hi`:               "hello\n",
+		`echo hi`:                   "hi\n", // only in command position
+		`'hi' 2>/dev/null; echo $?`: "127\n",
+	}
+	for line, want := range cases {
+		if out, _, _ := run(t, s, line); out != want {
+			t.Errorf("%q: got %q want %q", line, out, want)
+		}
+	}
+	run(t, s, `alias echo='echo E'`) // self-reference must not loop
+	if out, _, _ := run(t, s, `echo x`); out != "E x\n" {
+		t.Errorf("self alias: %q", out)
+	}
+	run(t, s, `unalias echo`)
+	out, _, _ := run(t, s, `type hi`)
+	if !strings.Contains(out, "aliased to `echo hello'") {
+		t.Errorf("type hi: %q", out)
+	}
+}
+
+func TestAssignmentPrefix(t *testing.T) {
+	s := New()
+	t.Cleanup(func() { os.Unsetenv("SARA_A") })
+	out, _, _ := run(t, s, `SARA_A=one sh -c 'echo $SARA_A'`)
+	if out != "one\n" {
+		t.Fatalf("prefix assign: %q", out)
+	}
+	if _, set := os.LookupEnv("SARA_A"); set {
+		t.Fatal("prefix assignment leaked into the shell")
+	}
+	run(t, s, `SARA_A=two`)
+	if os.Getenv("SARA_A") != "two" {
+		t.Fatal("bare assignment did not set the variable")
+	}
+}
+
+func TestStderrRedirects(t *testing.T) {
+	dir := inTempDir(t)
+	s := New()
+	out, _, _ := run(t, s, `sh -c 'echo out; echo err >&2' 2>&1 | sort`)
+	if out != "err\nout\n" {
+		t.Errorf("2>&1 into pipe: %q", out)
+	}
+	run(t, s, `sh -c 'echo out; echo err >&2' &> both.txt`)
+	b, _ := os.ReadFile(filepath.Join(dir, "both.txt"))
+	if string(b) != "out\nerr\n" && string(b) != "err\nout\n" {
+		t.Errorf("&> file: %q", b)
+	}
+	_, errOut, _ := run(t, s, `echo to-stderr >&2`)
+	if errOut != "to-stderr\n" {
+		t.Errorf(">&2: %q", errOut)
+	}
+}
+
+func TestBackgroundAndWait(t *testing.T) {
+	dir := inTempDir(t)
+	s := New()
+	out, _, _ := run(t, s, `sh -c 'sleep 0.2; echo late > bg.txt' & echo now; wait; cat bg.txt`)
+	if out != "now\nlate\n" {
+		t.Fatalf("got %q", out)
+	}
+	// A compound background job runs in a child sara; build one for the test.
+	_ = dir
+	out, _, _ = run(t, s, `echo $!`)
+	if strings.TrimSpace(out) == "" {
+		t.Error("$! not set after background job")
+	}
+}
+
+func TestSource(t *testing.T) {
+	dir := inTempDir(t)
+	os.WriteFile(filepath.Join(dir, "rc"), []byte("# comment\nalias g='echo sourced'\nexport SARA_SRC=\\\njoined\n"), 0o644)
+	t.Cleanup(func() { os.Unsetenv("SARA_SRC") })
+	s := New()
+	run(t, s, `source rc`)
+	if out, _, _ := run(t, s, `g; echo $SARA_SRC`); out != "sourced\njoined\n" {
+		t.Fatalf("got %q", out)
+	}
+}

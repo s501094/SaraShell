@@ -1,5 +1,6 @@
-// Package lexer turns a command line into words and operators, handling
-// quoting, escapes, ~ and $VAR expansion.
+// Package lexer turns a command line into words and operators. Words keep
+// their structure (literal / variable / ~, quoted or not) so expansion and
+// globbing can happen later, right before each command runs.
 package lexer
 
 import (
@@ -10,99 +11,212 @@ import (
 type Kind int
 
 const (
-	Word           Kind = iota
-	Pipe                // |
-	RedirOut            // >
-	RedirAppend         // >>
-	RedirIn             // <
-	RedirErr            // 2>
-	RedirErrAppend      // 2>>
+	WordToken       Kind = iota
+	Pipe                 // |
+	And                  // &&
+	Or                   // ||
+	Semi                 // ; or newline
+	Amp                  // &
+	RedirOut             // >   1>
+	RedirAppend          // >>  1>>
+	RedirIn              // <
+	RedirErr             // 2>
+	RedirErrAppend       // 2>>
+	RedirBoth            // &>
+	RedirBothAppend      // &>>
+	ErrToOut             // 2>&1
+	OutToErr             // >&2  1>&2
 )
 
-func (k Kind) String() string {
-	return [...]string{"word", "|", ">", ">>", "<", "2>", "2>>"}[k]
+var kindNames = [...]string{"word", "|", "&&", "||", ";", "&", ">", ">>", "<", "2>", "2>>", "&>", "&>>", "2>&1", ">&2"}
+
+func (k Kind) String() string { return kindNames[k] }
+
+// IsRedirect reports whether k is any redirection operator.
+func (k Kind) IsRedirect() bool { return k >= RedirOut }
+
+// NeedsTarget reports whether the redirection is followed by a file name.
+func (k Kind) NeedsTarget() bool { return k >= RedirOut && k <= RedirBothAppend }
+
+type PartKind int
+
+const (
+	Lit   PartKind = iota // literal text
+	Var                   // $NAME, ${NAME}, $?, $!, $$
+	Tilde                 // leading ~
+)
+
+type Part struct {
+	Kind   PartKind
+	Text   string // literal text, or the variable name
+	Quoted bool   // came from '...', "..." or a backslash escape
+}
+
+// Word is one shell word made of adjacent parts, e.g. "$HOME"/src'*'.
+type Word []Part
+
+// Literal returns the word's text if it is a single unquoted literal.
+func (w Word) Literal() (string, bool) {
+	if len(w) == 1 && w[0].Kind == Lit && !w[0].Quoted {
+		return w[0].Text, true
+	}
+	return "", false
+}
+
+// String renders the word back into shell syntax that lexes to the same parts.
+func (w Word) String() string {
+	var b strings.Builder
+	for _, p := range w {
+		switch p.Kind {
+		case Tilde:
+			b.WriteByte('~')
+		case Var:
+			if p.Quoted {
+				b.WriteString(`"${` + p.Text + `}"`)
+			} else {
+				b.WriteString("${" + p.Text + "}")
+			}
+		case Lit:
+			if p.Quoted {
+				b.WriteString("'" + strings.ReplaceAll(p.Text, "'", `'\''`) + "'")
+				continue
+			}
+			for _, c := range p.Text {
+				if strings.ContainsRune(" \t\n;&|<>()'\"\\$#~", c) {
+					b.WriteByte('\\')
+				}
+				b.WriteRune(c)
+			}
+		}
+	}
+	return b.String()
 }
 
 type Token struct {
-	Kind Kind
-	Val  string
-}
-
-// Env supplies values for expansion.
-type Env struct {
-	Get        func(name string) string
-	Home       string
-	LastStatus string
+	Kind     Kind
+	Word     Word // for Word tokens
+	Pos, End int  // rune offsets into the source line
 }
 
 var ErrUnterminated = errors.New("unterminated quote")
 
-// Lex splits line into tokens, performing expansion as it goes.
-func Lex(line string, env Env) ([]Token, error) {
+// Lex splits line into tokens. No expansion happens here.
+func Lex(line string) ([]Token, error) {
 	var (
-		toks   []Token
-		buf    strings.Builder
-		inWord bool // true once the current word has any content (even "")
-		r      = []rune(line)
+		r     = []rune(line)
+		toks  []Token
+		word  Word
+		start int
 	)
-	flush := func() {
-		if inWord {
-			toks = append(toks, Token{Word, buf.String()})
-			buf.Reset()
-			inWord = false
+	lit := func(s string, quoted bool) {
+		if n := len(word); n > 0 && word[n-1].Kind == Lit && word[n-1].Quoted == quoted {
+			word[n-1].Text += s
+			return
+		}
+		word = append(word, Part{Kind: Lit, Text: s, Quoted: quoted})
+	}
+	flush := func(end int) {
+		if word != nil {
+			toks = append(toks, Token{Kind: WordToken, Word: word, Pos: start, End: end})
+			word = nil
 		}
 	}
-	op := func(k Kind) { flush(); toks = append(toks, Token{Kind: k}) }
+	op := func(k Kind, pos, n int) {
+		flush(pos)
+		toks = append(toks, Token{Kind: k, Pos: pos, End: pos + n})
+	}
+	at := func(i int, s string) bool {
+		for j := 0; j < len(s); j++ {
+			if i+j >= len(r) || r[i+j] != rune(s[j]) {
+				return false
+			}
+		}
+		return true
+	}
 
 	for i := 0; i < len(r); i++ {
 		c := r[i]
+		if word == nil {
+			start = i
+		}
+		atStart := word == nil
 		switch {
-		case c == ' ' || c == '\t' || c == '\n':
-			flush()
-		case c == '#' && !inWord:
-			flush()
-			return toks, nil
-		case c == '|':
-			op(Pipe)
-		case c == '<':
-			op(RedirIn)
-		case c == '>':
-			if i+1 < len(r) && r[i+1] == '>' {
+		case c == ' ' || c == '\t' || c == '\r':
+			flush(i)
+		case c == '\n' || c == ';':
+			op(Semi, i, 1)
+		case c == '#' && atStart:
+			for i+1 < len(r) && r[i+1] != '\n' {
 				i++
-				op(RedirAppend)
-			} else {
-				op(RedirOut)
 			}
-		case c == '2' && !inWord && i+1 < len(r) && r[i+1] == '>':
+		case at(i, "||"):
+			op(Or, i, 2)
 			i++
-			if i+1 < len(r) && r[i+1] == '>' {
-				i++
-				op(RedirErrAppend)
-			} else {
-				op(RedirErr)
-			}
+		case c == '|':
+			op(Pipe, i, 1)
+		case at(i, "&&"):
+			op(And, i, 2)
+			i++
+		case at(i, "&>>"):
+			op(RedirBothAppend, i, 3)
+			i += 2
+		case at(i, "&>"):
+			op(RedirBoth, i, 2)
+			i++
+		case c == '&':
+			op(Amp, i, 1)
+		case atStart && at(i, "2>&1"):
+			op(ErrToOut, i, 4)
+			i += 3
+		case atStart && at(i, "2>>"):
+			op(RedirErrAppend, i, 3)
+			i += 2
+		case atStart && at(i, "2>"):
+			op(RedirErr, i, 2)
+			i++
+		case atStart && at(i, "1>&2"):
+			op(OutToErr, i, 4)
+			i += 3
+		case at(i, ">&2"):
+			op(OutToErr, i, 3)
+			i += 2
+		case atStart && at(i, "1>>"):
+			op(RedirAppend, i, 3)
+			i += 2
+		case atStart && at(i, "1>"):
+			op(RedirOut, i, 2)
+			i++
+		case at(i, ">>"):
+			op(RedirAppend, i, 2)
+			i++
+		case c == '>':
+			op(RedirOut, i, 1)
+		case c == '<':
+			op(RedirIn, i, 1)
 		case c == '\'':
 			end := indexRune(r, i+1, '\'')
 			if end < 0 {
 				return nil, ErrUnterminated
 			}
-			buf.WriteString(string(r[i+1 : end]))
-			inWord = true
+			lit(string(r[i+1:end]), true)
 			i = end
 		case c == '"':
-			inWord = true
-			i++
-			for ; i < len(r) && r[i] != '"'; i++ {
+			lit("", true)
+			for i++; i < len(r) && r[i] != '"'; i++ {
 				switch {
-				case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune(`"\$`+"`", r[i+1]):
+				case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]):
 					i++
-					buf.WriteRune(r[i])
+					lit(string(r[i]), true)
 				case r[i] == '$':
-					val, next := expandVar(r, i, env)
-					buf.WriteString(val)
-					i = next - 1
+					if p, next, ok := varRef(r, i); ok {
+						p.Quoted = true
+						word = append(word, p)
+						i = next - 1
+					} else {
+						lit("$", true)
+					}
 				default:
-					buf.WriteRune(r[i])
+					lit(string(r[i]), true)
 				}
 			}
 			if i >= len(r) {
@@ -111,52 +225,51 @@ func Lex(line string, env Env) ([]Token, error) {
 		case c == '\\':
 			if i+1 < len(r) {
 				i++
-				buf.WriteRune(r[i])
+				if r[i] == '\n' { // line continuation
+					continue
+				}
+				lit(string(r[i]), true)
 			}
-			inWord = true
 		case c == '$':
-			val, next := expandVar(r, i, env)
-			buf.WriteString(val)
-			i = next - 1
-			if val != "" { // unquoted empty vars vanish, like bash
-				inWord = true
+			if p, next, ok := varRef(r, i); ok {
+				word = append(word, p)
+				i = next - 1
+			} else {
+				lit("$", false)
 			}
-		case c == '~' && !inWord && (i+1 == len(r) || r[i+1] == '/' || isSpace(r[i+1])):
-			buf.WriteString(env.Home)
-			inWord = true
+		case c == '~' && atStart && (i+1 == len(r) || r[i+1] == '/' || isBreak(r[i+1])):
+			word = append(word, Part{Kind: Tilde})
 		default:
-			buf.WriteRune(c)
-			inWord = true
+			lit(string(c), false)
 		}
 	}
-	flush()
+	flush(len(r))
 	return toks, nil
 }
 
-// expandVar expands the variable starting at r[i] == '$'. It returns the
-// value and the index just past the variable reference.
-func expandVar(r []rune, i int, env Env) (string, int) {
+// varRef parses the variable reference at r[i] == '$'.
+func varRef(r []rune, i int) (Part, int, bool) {
 	j := i + 1
 	if j >= len(r) {
-		return "$", j
+		return Part{}, 0, false
 	}
-	switch {
-	case r[j] == '?':
-		return env.LastStatus, j + 1
-	case r[j] == '{':
+	switch c := r[j]; {
+	case c == '?' || c == '!' || c == '$':
+		return Part{Kind: Var, Text: string(c)}, j + 1, true
+	case c == '{':
 		end := indexRune(r, j+1, '}')
-		if end < 0 {
-			return "$", j
+		if end <= j+1 {
+			return Part{}, 0, false
 		}
-		return env.Get(string(r[j+1 : end])), end + 1
-	case isNameStart(r[j]):
+		return Part{Kind: Var, Text: string(r[j+1 : end])}, end + 1, true
+	case isNameStart(c):
 		k := j
 		for k < len(r) && isNameChar(r[k]) {
 			k++
 		}
-		return env.Get(string(r[j:k])), k
+		return Part{Kind: Var, Text: string(r[j:k])}, k, true
 	}
-	return "$", j
+	return Part{}, 0, false
 }
 
 func indexRune(r []rune, from int, c rune) int {
@@ -168,6 +281,6 @@ func indexRune(r []rune, from int, c rune) int {
 	return -1
 }
 
-func isSpace(c rune) bool     { return c == ' ' || c == '\t' || c == '\n' }
+func isBreak(c rune) bool     { return strings.ContainsRune(" \t\n;|&<>", c) }
 func isNameStart(c rune) bool { return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 func isNameChar(c rune) bool  { return isNameStart(c) || c >= '0' && c <= '9' }

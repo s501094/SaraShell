@@ -1,17 +1,20 @@
-// Package shell runs parsed pipelines and holds shell state.
+// Package shell runs parsed command lists and holds shell state.
 package shell
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"os/user"
-	"strconv"
+	"path/filepath"
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
+	"github.com/s501094/sara/internal/history"
 	"github.com/s501094/sara/internal/lexer"
 	"github.com/s501094/sara/internal/parser"
 )
@@ -28,18 +31,29 @@ type Shell struct {
 	LastStatus int
 	Exited     bool // set by the exit builtin
 	ExitCode   int
+	History    *history.History
 
-	prevDir  string
-	home     string
-	userName string
-	hostName string
-	stderr   io.Writer
+	// job control (interactive sessions only)
+	jobControl bool
+	ttyFd      int
+	pgid       int
+	tmodes     *unix.Termios
+	jobs       []*Job
+	lastBgPid  int
+	exitWarned bool
 
-	pathCache pathCache
+	aliases     map[string]string
+	sourceDepth int
+	prevDir     string
+	home        string
+	userName    string
+	hostName    string
+	stderr      io.Writer
+	pathCache   pathCache
 }
 
 func New() *Shell {
-	s := &Shell{stderr: os.Stderr}
+	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}}
 	s.home, _ = os.UserHomeDir()
 	// os/user works without a controlling terminal, unlike getlogin(3).
 	if u, err := user.Current(); err == nil {
@@ -49,6 +63,14 @@ func New() *Shell {
 	}
 	s.hostName, _ = os.Hostname()
 	return s
+}
+
+// Status is the code sara should exit with.
+func (s *Shell) Status() int {
+	if s.Exited {
+		return s.ExitCode
+	}
+	return s.LastStatus
 }
 
 // Prompt returns the colored user@host:cwd$ prompt; the $ turns red when
@@ -69,20 +91,19 @@ func (s *Shell) Prompt() string {
 		green, s.userName, reset, blue, s.hostName, reset, yellow, cwd, reset, mark)
 }
 
-// RunLine lexes, parses and runs one line, updating LastStatus.
+// RunLine parses and runs one line, updating LastStatus.
 func (s *Shell) RunLine(line string) int {
-	toks, err := lexer.Lex(line, lexer.Env{
-		Get:        os.Getenv,
-		Home:       s.home,
-		LastStatus: strconv.Itoa(s.LastStatus),
-	})
+	toks, err := lexer.Lex(line)
 	if err == nil {
-		var p parser.Pipeline
-		if p, err = parser.Parse(toks); err == nil {
-			if len(p) == 0 {
-				return s.LastStatus
+		var list parser.List
+		if list, err = parser.Parse(s.expandAliases(toks)); err == nil {
+			src := []rune(line)
+			for _, ao := range list {
+				if s.Exited {
+					break
+				}
+				s.runAndOr(ao, src)
 			}
-			s.LastStatus = s.runPipeline(p)
 			return s.LastStatus
 		}
 	}
@@ -91,102 +112,126 @@ func (s *Shell) RunLine(line string) int {
 	return 2
 }
 
-// stage is one running command in a pipeline.
-type stage struct {
-	wait func() int
+func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
+	text := strings.TrimSpace(string(src[min(ao.Pos, len(src)):min(ao.End, len(src))]))
+	if ao.Background {
+		s.LastStatus = s.launchBackground(ao, text)
+		return
+	}
+	s.LastStatus = s.runPipeline(ao.Pipes[0], text)
+	for i, op := range ao.Ops {
+		if s.Exited {
+			return
+		}
+		if (op == lexer.And) == (s.LastStatus == 0) {
+			s.LastStatus = s.runPipeline(ao.Pipes[i+1], text)
+		}
+	}
 }
 
-func (s *Shell) runPipeline(p parser.Pipeline) int {
+// runPipeline runs p in the foreground and returns its status.
+func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
 	// A lone builtin runs in-process so cd/export/exit affect the shell.
 	if len(p) == 1 {
-		if b, ok := builtins[p[0].Args[0]]; ok {
+		args, assigns := s.expandCommand(p[0])
+		if len(args) == 0 {
+			std := stdio{os.Stdin, os.Stdout, os.Stderr}
+			files, err := s.applyRedirs(p[0].Redirs, &std)
+			closeAll(files)
+			if err != nil {
+				return 1
+			}
+			for _, a := range assigns { // bare NAME=value sets it in the shell
+				k, v, _ := strings.Cut(a, "=")
+				os.Setenv(k, v)
+			}
+			return 0
+		}
+		if b, ok := builtins[args[0]]; ok {
 			std := stdio{os.Stdin, os.Stdout, os.Stderr}
 			files, err := s.applyRedirs(p[0].Redirs, &std)
 			defer closeAll(files)
 			if err != nil {
 				return 1
 			}
-			return b(s, p[0].Args, std)
+			return b(s, args, std)
 		}
 	}
-
-	stages := make([]stage, len(p))
-	in := os.Stdin
-	for i, c := range p {
-		var (
-			out    = os.Stdout
-			nextIn *os.File
-		)
-		if i < len(p)-1 {
-			r, w, err := os.Pipe()
-			if err != nil {
-				s.errorf("pipe: %v", err)
-				return 1
-			}
-			out, nextIn = w, r
-		}
-		// Files the parent must close once this stage no longer needs them.
-		var owned []*os.File
-		if in != os.Stdin {
-			owned = append(owned, in)
-		}
-		if out != os.Stdout {
-			owned = append(owned, out)
-		}
-
-		std := stdio{in, out, os.Stderr}
-		files, err := s.applyRedirs(c.Redirs, &std)
-		owned = append(owned, files...)
-		if err != nil {
-			closeAll(owned)
-			stages[i] = stage{func() int { return 1 }}
-		} else {
-			stages[i] = s.start(c.Args, std, owned)
-		}
-		in = nextIn
-	}
-
-	status := 0
-	for _, st := range stages {
-		status = st.wait()
-	}
-	return status
+	return s.waitForeground(s.startJob(p, text, true))
 }
 
-// start launches a builtin (in a goroutine) or an external command and
-// arranges for owned files to be closed when the parent is done with them.
-func (s *Shell) start(args []string, std stdio, owned []*os.File) stage {
-	if b, ok := builtins[args[0]]; ok {
-		done := make(chan int, 1)
-		go func() {
-			code := b(s, args, std)
-			closeAll(owned)
-			done <- code
-		}()
-		return stage{func() int { return <-done }}
+// expandAliases replaces alias names in command position.
+func (s *Shell) expandAliases(toks []lexer.Token) []lexer.Token {
+	if len(s.aliases) == 0 {
+		return toks
 	}
-
-	path, err := exec.LookPath(args[0])
-	if err != nil {
-		closeAll(owned)
-		code := 127
-		if errors.Is(err, exec.ErrNotFound) {
-			fmt.Fprintf(std.err, "%ssara: %s: command not found%s\n", red, args[0], reset)
+	out := make([]lexer.Token, 0, len(toks))
+	cmdStart := true
+	for _, t := range toks {
+		if t.Kind == lexer.WordToken && cmdStart {
+			out = append(out, s.aliasTokens(t, map[string]bool{})...)
 		} else {
-			s.errorf("%s: %v", args[0], err)
-			code = 126
+			out = append(out, t)
 		}
-		return stage{func() int { return code }}
+		switch t.Kind {
+		case lexer.Pipe, lexer.And, lexer.Or, lexer.Semi, lexer.Amp:
+			cmdStart = true
+		case lexer.WordToken:
+			cmdStart = false
+		}
 	}
+	return out
+}
 
-	cmd := &exec.Cmd{Path: path, Args: args, Stdin: std.in, Stdout: std.out, Stderr: std.err}
-	err = cmd.Start()
-	closeAll(owned) // the child has its own copies now
-	if err != nil {
-		s.errorf("%s: %v", args[0], err)
-		return stage{func() int { return 126 }}
+func (s *Shell) aliasTokens(t lexer.Token, seen map[string]bool) []lexer.Token {
+	name, ok := t.Word.Literal()
+	val, has := s.aliases[name]
+	if !ok || !has || seen[name] {
+		return []lexer.Token{t}
 	}
-	return stage{func() int { return exitCode(cmd.Wait()) }}
+	seen[name] = true
+	toks, err := lexer.Lex(val)
+	if err != nil {
+		return []lexer.Token{t}
+	}
+	for i := range toks {
+		toks[i].Pos, toks[i].End = t.Pos, t.End
+	}
+	if len(toks) > 0 && toks[0].Kind == lexer.WordToken {
+		toks = append(s.aliasTokens(toks[0], seen), toks[1:]...)
+	}
+	return toks
+}
+
+// RunScript runs commands from r line by line. A trailing backslash joins
+// a line with the next one.
+func (s *Shell) RunScript(r io.Reader) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	var pending string
+	for sc.Scan() && !s.Exited {
+		line := pending + sc.Text()
+		if n := len(line) - len(strings.TrimRight(line, `\`)); n%2 == 1 {
+			pending = line[:len(line)-1]
+			continue
+		}
+		pending = ""
+		s.RunLine(line)
+	}
+	if pending != "" && !s.Exited {
+		s.RunLine(pending)
+	}
+}
+
+// SourceRC runs ~/.sararc if it exists.
+func (s *Shell) SourceRC() {
+	f, err := os.Open(filepath.Join(s.home, ".sararc"))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	s.RunScript(f)
+	s.LastStatus = 0
 }
 
 type stdio struct {
@@ -197,20 +242,35 @@ type stdio struct {
 func (s *Shell) applyRedirs(rs []parser.Redirect, std *stdio) ([]*os.File, error) {
 	var opened []*os.File
 	for _, r := range rs {
+		switch r.Kind {
+		case lexer.ErrToOut:
+			std.err = std.out
+			continue
+		case lexer.OutToErr:
+			std.out = std.err
+			continue
+		}
+		targets := s.expandWord(r.Target)
+		if len(targets) != 1 {
+			s.errorf("%s: ambiguous redirect", r.Target.String())
+			return opened, errors.New("ambiguous redirect")
+		}
 		var (
-			f   *os.File
-			err error
+			f    *os.File
+			err  error
+			trnc = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+			app  = os.O_WRONLY | os.O_CREATE | os.O_APPEND
 		)
 		switch r.Kind {
 		case lexer.RedirIn:
-			f, err = os.Open(r.Target)
-		case lexer.RedirOut, lexer.RedirErr:
-			f, err = os.OpenFile(r.Target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-		case lexer.RedirAppend, lexer.RedirErrAppend:
-			f, err = os.OpenFile(r.Target, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+			f, err = os.Open(targets[0])
+		case lexer.RedirOut, lexer.RedirErr, lexer.RedirBoth:
+			f, err = os.OpenFile(targets[0], trnc, 0o644)
+		default:
+			f, err = os.OpenFile(targets[0], app, 0o644)
 		}
 		if err != nil {
-			s.errorf("%s: %v", r.Target, unwrapPathErr(err))
+			s.errorf("%s: %v", targets[0], unwrapPathErr(err))
 			return opened, err
 		}
 		opened = append(opened, f)
@@ -219,28 +279,13 @@ func (s *Shell) applyRedirs(rs []parser.Redirect, std *stdio) ([]*os.File, error
 			std.in = f
 		case lexer.RedirOut, lexer.RedirAppend:
 			std.out = f
-		default:
+		case lexer.RedirErr, lexer.RedirErrAppend:
 			std.err = f
+		default: // &> and &>>
+			std.out, std.err = f, f
 		}
 	}
 	return opened, nil
-}
-
-func exitCode(err error) int {
-	if err == nil {
-		return 0
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
-			if ws.Signal() == syscall.SIGINT {
-				fmt.Fprintln(os.Stderr)
-			}
-			return 128 + int(ws.Signal())
-		}
-		return ee.ExitCode()
-	}
-	return 1
 }
 
 func closeAll(fs []*os.File) {
@@ -253,6 +298,13 @@ func unwrapPathErr(err error) error {
 	var pe *os.PathError
 	if errors.As(err, &pe) {
 		return pe.Err
+	}
+	var se *os.SyscallError
+	if errors.As(err, &se) {
+		return se.Err
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return syscall.ENOENT
 	}
 	return err
 }

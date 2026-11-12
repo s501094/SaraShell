@@ -13,6 +13,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/term"
+
+	"github.com/s501094/sara/internal/history"
 )
 
 // ErrInterrupt is returned when the user presses Ctrl+C.
@@ -24,7 +26,7 @@ type Completer func(before string) (start int, cands []string)
 
 type Editor struct {
 	Complete Completer
-	History  []string
+	History  *history.History // may be nil
 
 	in  *bufio.Reader
 	out *bufio.Writer
@@ -35,7 +37,9 @@ type Editor struct {
 	promptW   int
 	buf       []rune
 	pos       int
-	cursorRow int // rows between the prompt's first row and the cursor
+	cursorRow int    // rows between the prompt's first row and the cursor
+	histIdx   int    // position while browsing history; len(lines) = editing
+	draft     string // what was typed before browsing; also the search prefix
 }
 
 func New() *Editor {
@@ -46,15 +50,11 @@ func New() *Editor {
 	}
 }
 
-// AddHistory records a line, skipping blanks and immediate repeats.
-func (e *Editor) AddHistory(s string) {
-	if strings.TrimSpace(s) == "" {
-		return
+func (e *Editor) histLines() []string {
+	if e.History == nil {
+		return nil
 	}
-	if n := len(e.History); n > 0 && e.History[n-1] == s {
-		return
-	}
-	e.History = append(e.History, s)
+	return e.History.Lines
 }
 
 // ReadLine shows prompt and returns the edited line. It returns io.EOF on
@@ -68,7 +68,14 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 
 	e.prompt, e.promptW = prompt, visibleWidth(prompt)
 	e.buf, e.pos, e.cursorRow = e.buf[:0], 0, 0
-	histIdx, draft := len(e.History), ""
+	e.histIdx, e.draft = len(e.histLines()), ""
+
+	accept := func() (string, error) {
+		e.pos = len(e.buf)
+		e.refresh()
+		e.write("\r\n")
+		return string(e.buf), nil
+	}
 
 	e.refresh()
 	for {
@@ -76,12 +83,10 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		before, browsing := string(e.buf), e.histIdx
 		switch r {
 		case '\r', '\n':
-			e.pos = len(e.buf)
-			e.refresh()
-			e.write("\r\n")
-			return string(e.buf), nil
+			return accept()
 		case 3: // Ctrl+C
 			e.pos = len(e.buf)
 			e.refresh()
@@ -117,17 +122,21 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			e.write("\x1b[H\x1b[2J")
 			e.cursorRow = 0
 		case 16: // Ctrl+P
-			histIdx, draft = e.history(histIdx, draft, -1)
+			e.histMove(-1)
 		case 14: // Ctrl+N
-			histIdx, draft = e.history(histIdx, draft, 1)
+			e.histMove(1)
+		case 18: // Ctrl+R
+			if e.reverseSearch() {
+				return accept()
+			}
 		case '\t':
 			e.complete()
 		case 27: // escape sequence
 			switch e.readEscape() {
 			case "A":
-				histIdx, draft = e.history(histIdx, draft, -1)
+				e.histMove(-1)
 			case "B":
-				histIdx, draft = e.history(histIdx, draft, 1)
+				e.histMove(1)
 			case "C":
 				e.move(1)
 			case "D":
@@ -138,6 +147,14 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				e.pos = len(e.buf)
 			case "3~":
 				e.deleteAt(e.pos)
+			case "1;5D", "1;3D", "alt-b": // Ctrl/Alt+Left
+				e.pos = e.wordLeft()
+			case "1;5C", "1;3C", "alt-f": // Ctrl/Alt+Right
+				e.pos = e.wordRight()
+			case "alt-d":
+				e.buf = append(e.buf[:e.pos], e.buf[e.wordRight():]...)
+			case "alt-\x7f":
+				e.deleteWordBack()
 			}
 		default:
 			if r >= 32 {
@@ -147,16 +164,23 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				e.pos++
 			}
 		}
+		// Editing a recalled line starts a fresh prefix search on next Up.
+		if e.histIdx == browsing && string(e.buf) != before {
+			e.histIdx = len(e.histLines())
+		}
 		e.refresh()
 	}
 }
 
-// readEscape reads the rest of an ESC sequence like "[A" or "[3~" and returns
-// the part after the bracket.
+// readEscape reads the rest of an ESC sequence and returns the part after
+// "[" / "O" (e.g. "A", "3~", "1;5C"), or "alt-x" for ESC followed by x.
 func (e *Editor) readEscape() string {
 	b, _, err := e.in.ReadRune()
-	if err != nil || (b != '[' && b != 'O') {
+	if err != nil {
 		return ""
+	}
+	if b != '[' && b != 'O' {
+		return "alt-" + string(b)
 	}
 	var seq strings.Builder
 	for {
@@ -181,7 +205,7 @@ func (e *Editor) deleteAt(i int) {
 	}
 }
 
-func (e *Editor) deleteWordBack() {
+func (e *Editor) wordLeft() int {
 	i := e.pos
 	for i > 0 && e.buf[i-1] == ' ' {
 		i--
@@ -189,25 +213,114 @@ func (e *Editor) deleteWordBack() {
 	for i > 0 && e.buf[i-1] != ' ' {
 		i--
 	}
+	return i
+}
+
+func (e *Editor) wordRight() int {
+	i, n := e.pos, len(e.buf)
+	for i < n && e.buf[i] == ' ' {
+		i++
+	}
+	for i < n && e.buf[i] != ' ' {
+		i++
+	}
+	return i
+}
+
+func (e *Editor) deleteWordBack() {
+	i := e.wordLeft()
 	e.buf = append(e.buf[:i], e.buf[e.pos:]...)
 	e.pos = i
 }
 
-func (e *Editor) history(idx int, draft string, d int) (int, string) {
-	n := idx + d
-	if n < 0 || n > len(e.History) {
-		return idx, draft
+// histMove steps through history. Like fish, if something was typed before
+// browsing, only entries starting with that text are shown.
+func (e *Editor) histMove(d int) {
+	lines := e.histLines()
+	if e.histIdx >= len(lines) {
+		e.histIdx = len(lines)
+		e.draft = string(e.buf)
 	}
-	if idx == len(e.History) {
-		draft = string(e.buf)
+	cur := string(e.buf)
+	for i := e.histIdx + d; i >= 0 && i <= len(lines); i += d {
+		if i == len(lines) {
+			e.histIdx = i
+			e.setBuf(e.draft)
+			return
+		}
+		if strings.HasPrefix(lines[i], e.draft) && lines[i] != cur {
+			e.histIdx = i
+			e.setBuf(lines[i])
+			return
+		}
 	}
-	if n == len(e.History) {
-		e.buf = []rune(draft)
-	} else {
-		e.buf = []rune(e.History[n])
-	}
+}
+
+func (e *Editor) setBuf(s string) {
+	e.buf = []rune(s)
 	e.pos = len(e.buf)
-	return n, draft
+}
+
+// reverseSearch implements Ctrl+R incremental search. It returns true if
+// the user pressed Enter to run the match.
+func (e *Editor) reverseSearch() bool {
+	lines := e.histLines()
+	origBuf, origPos := string(e.buf), e.pos
+	origPrompt, origW := e.prompt, e.promptW
+	defer func() { e.prompt, e.promptW = origPrompt, origW }()
+
+	var query []rune
+	idx, failed := len(lines), false
+	search := func(from int) {
+		q := string(query)
+		for i := min(from, len(lines)-1); i >= 0; i-- {
+			if off := strings.Index(lines[i], q); off >= 0 {
+				idx, failed = i, false
+				e.buf = []rune(lines[i])
+				e.pos = utf8.RuneCountInString(lines[i][:off])
+				return
+			}
+		}
+		failed = true
+	}
+	for {
+		label := "(reverse-i-search)"
+		if failed {
+			label = "(failed reverse-i-search)"
+		}
+		e.prompt = fmt.Sprintf("%s`%s': ", label, string(query))
+		e.promptW = visibleWidth(e.prompt)
+		e.refresh()
+
+		r, _, err := e.in.ReadRune()
+		if err != nil {
+			return false
+		}
+		switch {
+		case r == 18: // Ctrl+R again: older match
+			if len(query) > 0 {
+				search(idx - 1)
+			}
+		case r == 127 || r == 8:
+			if len(query) > 0 {
+				query = query[:len(query)-1]
+				search(len(lines) - 1)
+			}
+		case r == '\r' || r == '\n':
+			return true
+		case r == 27 && e.in.Buffered() > 0: // arrow etc.: keep match, stop
+			e.readEscape()
+			return false
+		case r == 7 || r == 3 || r == 27: // Ctrl+G, Ctrl+C, Esc: cancel
+			e.buf, e.pos = []rune(origBuf), origPos
+			return false
+		case r >= 32:
+			query = append(query, r)
+			search(idx)
+		default: // any other control key: keep the match for editing
+			return false
+		}
+	}
 }
 
 func (e *Editor) complete() {

@@ -27,9 +27,9 @@ func (s *Shell) Complete(before string) (int, []string) {
 	start := wordStart(before)
 	partial := unescape(before[start:])
 
-	// Only look at the command after the last pipe.
+	// Only look at the command after the last | ; or &.
 	head := before[:start]
-	if i := strings.LastIndexByte(head, '|'); i >= 0 {
+	if i := strings.LastIndexAny(head, "|;&"); i >= 0 {
 		head = head[i+1:]
 	}
 	words := strings.Fields(head)
@@ -59,6 +59,11 @@ func (s *Shell) commandCandidates(prefix string) []string {
 	for _, b := range BuiltinNames() {
 		if strings.HasPrefix(b, prefix) {
 			seen[b] = true
+		}
+	}
+	for a := range s.aliases {
+		if strings.HasPrefix(a, prefix) {
+			seen[a] = true
 		}
 	}
 	path := os.Getenv("PATH")
@@ -148,7 +153,7 @@ func prefixed(list []string, p string) []string {
 // backslash-escaped spaces as part of the word.
 func wordStart(s string) int {
 	for i := len(s) - 1; i >= 0; i-- {
-		if (s[i] == ' ' || s[i] == '|') && (i == 0 || s[i-1] != '\\') {
+		if strings.IndexByte(" |;&<>", s[i]) >= 0 && (i == 0 || s[i-1] != '\\') {
 			return i + 1
 		}
 	}

@@ -1,0 +1,487 @@
+package shell
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+	"golang.org/x/term"
+
+	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/sara/internal/parser"
+)
+
+// stage is one command of a pipeline: an external process or an in-process
+// builtin running in a goroutine.
+type stage struct {
+	pid     int      // 0 for builtins and stages that never started
+	ch      chan int // builtin result
+	done    bool
+	stopped bool
+	status  int
+}
+
+// Job is a running or stopped pipeline.
+type Job struct {
+	ID     int
+	Pgid   int // 0 if no external process was started
+	Text   string
+	stages []*stage
+	tmodes *unix.Termios // terminal modes saved when the job stopped
+}
+
+func (j *Job) addDone(code int) { j.stages = append(j.stages, &stage{done: true, status: code}) }
+
+func (j *Job) done() bool {
+	for _, st := range j.stages {
+		if !st.done {
+			return false
+		}
+	}
+	return true
+}
+
+// settled: every external process has exited or stopped.
+func (j *Job) settled() bool {
+	for _, st := range j.stages {
+		if st.pid != 0 && !st.done && !st.stopped {
+			return false
+		}
+	}
+	return true
+}
+
+func (j *Job) stopped() bool {
+	any := false
+	for _, st := range j.stages {
+		if st.pid != 0 && !st.done {
+			if !st.stopped {
+				return false
+			}
+			any = true
+		}
+	}
+	return any
+}
+
+func (j *Job) status() int {
+	if len(j.stages) == 0 {
+		return 0
+	}
+	return j.stages[len(j.stages)-1].status
+}
+
+func (j *Job) lastPid() int {
+	for i := len(j.stages) - 1; i >= 0; i-- {
+		if j.stages[i].pid != 0 {
+			return j.stages[i].pid
+		}
+	}
+	return 0
+}
+
+func (j *Job) update(pid int, ws syscall.WaitStatus) {
+	for _, st := range j.stages {
+		if st.pid != pid {
+			continue
+		}
+		switch {
+		case ws.Stopped():
+			st.stopped = true
+		case ws.Continued():
+			st.stopped = false
+		case ws.Exited():
+			st.done, st.stopped, st.status = true, false, ws.ExitStatus()
+		case ws.Signaled():
+			st.done, st.stopped, st.status = true, false, 128+int(ws.Signal())
+		}
+		return
+	}
+}
+
+// collectBuiltins gathers results from builtin goroutines; with block=false
+// it only takes results that are already available.
+func (j *Job) collectBuiltins(block bool) {
+	for _, st := range j.stages {
+		if st.ch == nil || st.done {
+			continue
+		}
+		if block {
+			st.status, st.done = <-st.ch, true
+			continue
+		}
+		select {
+		case st.status = <-st.ch:
+			st.done = true
+		default:
+		}
+	}
+}
+
+// startJob starts every command of a pipeline, connected by pipes.
+func (s *Shell) startJob(p parser.Pipeline, text string, fg bool) *Job {
+	job := &Job{Text: text}
+	in := os.Stdin
+	for i, c := range p {
+		out := os.Stdout
+		var nextIn *os.File
+		if i < len(p)-1 {
+			r, w, err := os.Pipe()
+			if err != nil {
+				s.errorf("pipe: %v", err)
+				job.addDone(1)
+				break
+			}
+			out, nextIn = w, r
+		}
+		// Files the parent closes once the stage has its own copies.
+		var owned []*os.File
+		if in != os.Stdin {
+			owned = append(owned, in)
+		}
+		if out != os.Stdout {
+			owned = append(owned, out)
+		}
+		std := stdio{in, out, os.Stderr}
+		args, assigns := s.expandCommand(c)
+		files, err := s.applyRedirs(c.Redirs, &std)
+		owned = append(owned, files...)
+		switch {
+		case err != nil:
+			closeAll(owned)
+			job.addDone(1)
+		case len(args) == 0:
+			closeAll(owned)
+			job.addDone(0)
+		default:
+			s.startStage(job, args, assigns, std, owned, fg)
+		}
+		in = nextIn
+	}
+	return job
+}
+
+func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []*os.File, fg bool) {
+	if b, ok := builtins[args[0]]; ok {
+		st := &stage{ch: make(chan int, 1)}
+		job.stages = append(job.stages, st)
+		go func() {
+			code := b(s, args, std)
+			closeAll(owned)
+			st.ch <- code
+		}()
+		return
+	}
+
+	path, err := exec.LookPath(args[0])
+	if err != nil {
+		closeAll(owned)
+		if errors.Is(err, exec.ErrNotFound) {
+			fmt.Fprintf(std.err, "%ssara: %s: command not found%s\n", red, args[0], reset)
+			job.addDone(127)
+		} else {
+			s.errorf("%s: %v", args[0], err)
+			job.addDone(126)
+		}
+		return
+	}
+
+	var env []string // nil inherits the shell's environment
+	if len(assigns) > 0 {
+		env = append(os.Environ(), assigns...)
+	}
+	files := []*os.File{std.in, std.out, std.err}
+	sys := &syscall.SysProcAttr{}
+	if s.jobControl {
+		sys.Setpgid, sys.Pgid = true, job.Pgid
+		if fg && job.Pgid == 0 {
+			// The child puts its process group in the foreground before
+			// exec, so it can never read the terminal before owning it.
+			sys.Foreground = true
+			sys.Ctty = ttyIndex(&files)
+		}
+	}
+	proc, err := os.StartProcess(path, args, &os.ProcAttr{Env: env, Files: files, Sys: sys})
+	closeAll(owned)
+	if err != nil {
+		s.errorf("%s: %v", args[0], unwrapPathErr(err))
+		job.addDone(126)
+		return
+	}
+	if job.Pgid == 0 {
+		job.Pgid = proc.Pid
+	}
+	job.stages = append(job.stages, &stage{pid: proc.Pid})
+	proc.Release() // we reap with wait4 ourselves
+}
+
+// ttyIndex returns the child fd that refers to the terminal, adding the
+// shell's terminal as fd 3 if all three standard streams are redirected.
+func ttyIndex(files *[]*os.File) int {
+	for i, f := range *files {
+		if term.IsTerminal(int(f.Fd())) {
+			return i
+		}
+	}
+	*files = append(*files, os.Stdin)
+	return 3
+}
+
+// waitJob blocks until every external process in the job has exited or
+// stopped, then collects builtin results if the job finished.
+func (s *Shell) waitJob(job *Job) {
+	flags := 0
+	if s.jobControl {
+		flags = syscall.WUNTRACED
+	}
+	for !job.settled() {
+		target := -job.Pgid
+		if !s.jobControl {
+			target = 0
+			for _, st := range job.stages {
+				if st.pid != 0 && !st.done {
+					target = st.pid
+					break
+				}
+			}
+		}
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(target, &ws, flags, nil)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil { // ECHILD: nothing left to wait for
+			for _, st := range job.stages {
+				if st.pid != 0 && !st.done {
+					st.done = true
+				}
+			}
+			break
+		}
+		job.update(pid, ws)
+	}
+	if !job.stopped() {
+		job.collectBuiltins(true)
+	}
+}
+
+// waitForeground waits for a foreground job, then takes the terminal back.
+func (s *Shell) waitForeground(job *Job) int {
+	s.waitJob(job)
+	if s.jobControl && job.Pgid != 0 {
+		s.giveTerminal(s.pgid)
+		if job.stopped() {
+			job.tmodes = s.getTermios()
+			s.addJob(job)
+			fmt.Fprintf(os.Stderr, "\n[%d]+  Stopped                 %s\n", job.ID, job.Text)
+		} else {
+			s.removeJob(job)
+		}
+		s.setTermios(s.tmodes) // undo whatever the program left behind
+	}
+	if job.stopped() {
+		return 128 + int(syscall.SIGTSTP)
+	}
+	if s.jobControl && job.status() == 128+int(syscall.SIGINT) {
+		fmt.Fprintln(os.Stderr)
+	}
+	return job.status()
+}
+
+// launchBackground starts an and-or chain without waiting for it. Chains of
+// several pipelines, or pipelines containing builtins, run in a child sara
+// so they can be stopped, resumed and killed as one job.
+func (s *Shell) launchBackground(ao parser.AndOr, text string) int {
+	var job *Job
+	if len(ao.Pipes) == 1 && !s.hasBuiltin(ao.Pipes[0]) {
+		job = s.startJob(ao.Pipes[0], text, false)
+	} else {
+		self, err := os.Executable()
+		if err != nil {
+			s.errorf("cannot run in background: %v", err)
+			return 1
+		}
+		q := func(v string) lexer.Word { return lexer.Word{{Kind: lexer.Lit, Text: v, Quoted: true}} }
+		cmd := parser.Command{Words: []lexer.Word{q(self), q("-c"), q(ao.String())}}
+		job = s.startJob(parser.Pipeline{cmd}, text, false)
+	}
+	if job.Pgid == 0 { // nothing started, e.g. command not found
+		return job.status()
+	}
+	s.addJob(job)
+	s.lastBgPid = job.lastPid()
+	if s.jobControl {
+		fmt.Fprintf(os.Stderr, "[%d] %d\n", job.ID, s.lastBgPid)
+	}
+	return 0
+}
+
+func (s *Shell) hasBuiltin(p parser.Pipeline) bool {
+	for _, c := range p {
+		for _, w := range c.Words {
+			if _, _, ok := splitAssignment(w); ok {
+				continue
+			}
+			if name, ok := w.Literal(); ok && builtins[name] != nil {
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// ReapJobs collects status changes of background jobs without blocking and
+// reports finished and newly stopped ones.
+func (s *Shell) ReapJobs() {
+	for _, job := range append([]*Job(nil), s.jobs...) {
+		wasStopped := job.stopped()
+		for _, st := range job.stages {
+			if st.pid == 0 || st.done {
+				continue
+			}
+			var ws syscall.WaitStatus
+			pid, err := syscall.Wait4(st.pid, &ws, syscall.WNOHANG|syscall.WUNTRACED|syscall.WCONTINUED, nil)
+			if err == syscall.ECHILD {
+				st.done = true
+			} else if err == nil && pid == st.pid {
+				job.update(pid, ws)
+			}
+		}
+		job.collectBuiltins(false)
+		switch {
+		case job.done():
+			if s.jobControl {
+				state := "Done"
+				if st := job.status(); st != 0 {
+					state = "Exit " + strconv.Itoa(st)
+				}
+				fmt.Fprintf(os.Stderr, "[%d]   %-22s %s\n", job.ID, state, job.Text)
+			}
+			s.removeJob(job)
+		case job.stopped() && !wasStopped && s.jobControl:
+			fmt.Fprintf(os.Stderr, "[%d]+  %-22s %s\n", job.ID, "Stopped", job.Text)
+		}
+	}
+}
+
+func (s *Shell) addJob(job *Job) {
+	for _, j := range s.jobs {
+		if j == job {
+			return
+		}
+	}
+	job.ID = 1
+	for _, j := range s.jobs {
+		job.ID = max(job.ID, j.ID+1)
+	}
+	s.jobs = append(s.jobs, job)
+}
+
+func (s *Shell) removeJob(job *Job) {
+	for i, j := range s.jobs {
+		if j == job {
+			s.jobs = append(s.jobs[:i], s.jobs[i+1:]...)
+			return
+		}
+	}
+}
+
+// findJob resolves "", "%2", "2", "%+" or "%vim" to a job.
+func (s *Shell) findJob(spec string) (*Job, error) {
+	if len(s.jobs) == 0 {
+		return nil, errors.New("no current job")
+	}
+	spec = strings.TrimPrefix(spec, "%")
+	if spec == "" || spec == "+" || spec == "%" {
+		return s.jobs[len(s.jobs)-1], nil
+	}
+	if n, err := strconv.Atoi(spec); err == nil {
+		for _, j := range s.jobs {
+			if j.ID == n {
+				return j, nil
+			}
+		}
+		return nil, fmt.Errorf("%%%s: no such job", spec)
+	}
+	for i := len(s.jobs) - 1; i >= 0; i-- {
+		if strings.HasPrefix(s.jobs[i].Text, spec) {
+			return s.jobs[i], nil
+		}
+	}
+	return nil, fmt.Errorf("%%%s: no such job", spec)
+}
+
+func (s *Shell) continueJob(job *Job) {
+	for _, st := range job.stages {
+		st.stopped = false
+	}
+	syscall.Kill(-job.Pgid, syscall.SIGCONT)
+}
+
+func (s *Shell) hasStoppedJobs() bool {
+	for _, j := range s.jobs {
+		if j.stopped() {
+			return true
+		}
+	}
+	return false
+}
+
+// EnableJobControl puts the shell in its own process group and takes the
+// terminal. Call it only for interactive sessions.
+func (s *Shell) EnableJobControl() error {
+	fd := int(os.Stdin.Fd())
+	fg, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	if err != nil {
+		return err
+	}
+	if fg != syscall.Getpgrp() {
+		return errors.New("not started in the foreground")
+	}
+	pid := os.Getpid()
+	if syscall.Getpgrp() != pid {
+		if err := syscall.Setpgid(0, 0); err != nil {
+			return err
+		}
+	}
+	s.ttyFd, s.pgid = fd, pid
+	s.giveTerminal(pid)
+	s.tmodes = s.getTermios()
+	s.jobControl = true
+	return nil
+}
+
+// giveTerminal makes pgid the terminal's foreground process group. SIGTTOU
+// is blocked on this thread so the call works while the shell itself is in
+// the background (after a job stops), without ignoring the signal — ignored
+// signals would be inherited by every child.
+func (s *Shell) giveTerminal(pgid int) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var set, old unix.Sigset_t
+	set.Val[0] = 1 << (uint(syscall.SIGTTOU) - 1)
+	unix.PthreadSigmask(unix.SIG_BLOCK, &set, &old)
+	unix.IoctlSetPointerInt(s.ttyFd, unix.TIOCSPGRP, pgid)
+	unix.PthreadSigmask(unix.SIG_SETMASK, &old, nil)
+}
+
+func (s *Shell) getTermios() *unix.Termios {
+	t, err := unix.IoctlGetTermios(s.ttyFd, unix.TCGETS)
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+func (s *Shell) setTermios(t *unix.Termios) {
+	if t != nil {
+		unix.IoctlSetTermios(s.ttyFd, unix.TCSETSW, t)
+	}
+}

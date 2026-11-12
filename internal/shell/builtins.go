@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 type builtin func(s *Shell, args []string, std stdio) int
@@ -15,13 +16,26 @@ var builtins map[string]builtin
 
 func init() {
 	builtins = map[string]builtin{
-		"cd":     builtinCd,
-		"echo":   builtinEcho,
-		"exit":   builtinExit,
-		"export": builtinExport,
-		"pwd":    builtinPwd,
-		"type":   builtinType,
-		"unset":  builtinUnset,
+		".":       builtinSource,
+		"alias":   builtinAlias,
+		"bg":      builtinBg,
+		"cd":      builtinCd,
+		"echo":    builtinEcho,
+		"exec":    builtinExec,
+		"exit":    builtinExit,
+		"export":  builtinExport,
+		"false":   func(*Shell, []string, stdio) int { return 1 },
+		"fg":      builtinFg,
+		"history": builtinHistory,
+		"jobs":    builtinJobs,
+		"kill":    builtinKill,
+		"pwd":     builtinPwd,
+		"source":  builtinSource,
+		"true":    func(*Shell, []string, stdio) int { return 0 },
+		"type":    builtinType,
+		"unalias": builtinUnalias,
+		"unset":   builtinUnset,
+		"wait":    builtinWait,
 	}
 }
 
@@ -49,6 +63,11 @@ func builtinEcho(_ *Shell, args []string, std stdio) int {
 }
 
 func builtinExit(s *Shell, args []string, std stdio) int {
+	if s.jobControl && !s.exitWarned && s.hasStoppedJobs() {
+		fmt.Fprintln(std.err, "There are stopped jobs. Run exit again to quit anyway.")
+		s.exitWarned = true
+		return 1
+	}
 	code := s.LastStatus
 	if len(args) > 1 {
 		n, err := strconv.Atoi(args[1])
@@ -108,7 +127,7 @@ func builtinExport(_ *Shell, args []string, std stdio) int {
 		sort.Strings(env)
 		for _, kv := range env {
 			k, v, _ := strings.Cut(kv, "=")
-			fmt.Fprintf(std.out, "export %s=%q\n", k, v)
+			fmt.Fprintf(std.out, "export %s=%s\n", k, shellQuote(v))
 		}
 		return 0
 	}
@@ -136,14 +155,16 @@ func builtinUnset(_ *Shell, args []string, _ stdio) int {
 	return 0
 }
 
-func builtinType(_ *Shell, args []string, std stdio) int {
+func builtinType(s *Shell, args []string, std stdio) int {
 	if len(args) < 2 {
 		fmt.Fprintln(std.err, "sara: type: missing operand")
 		return 1
 	}
 	status := 0
 	for _, name := range args[1:] {
-		if _, ok := builtins[name]; ok {
+		if v, ok := s.aliases[name]; ok {
+			fmt.Fprintf(std.out, "%s is aliased to `%s'\n", name, v)
+		} else if _, ok := builtins[name]; ok {
 			fmt.Fprintf(std.out, "%s is a shell builtin\n", name)
 		} else if p, err := exec.LookPath(name); err == nil {
 			fmt.Fprintf(std.out, "%s is %s\n", name, p)
@@ -153,6 +174,293 @@ func builtinType(_ *Shell, args []string, std stdio) int {
 		}
 	}
 	return status
+}
+
+func builtinAlias(s *Shell, args []string, std stdio) int {
+	if len(args) == 1 {
+		names := make([]string, 0, len(s.aliases))
+		for n := range s.aliases {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			fmt.Fprintf(std.out, "alias %s=%s\n", n, shellQuote(s.aliases[n]))
+		}
+		return 0
+	}
+	status := 0
+	for _, a := range args[1:] {
+		name, val, ok := strings.Cut(a, "=")
+		if !ok {
+			if v, has := s.aliases[name]; has {
+				fmt.Fprintf(std.out, "alias %s=%s\n", name, shellQuote(v))
+			} else {
+				fmt.Fprintf(std.err, "sara: alias: %s: not found\n", name)
+				status = 1
+			}
+			continue
+		}
+		if name == "" || strings.ContainsAny(name, " \t/|&;<>()$`'\"\\") {
+			fmt.Fprintf(std.err, "sara: alias: `%s': invalid alias name\n", name)
+			status = 1
+			continue
+		}
+		s.aliases[name] = val
+	}
+	return status
+}
+
+func builtinUnalias(s *Shell, args []string, std stdio) int {
+	if len(args) < 2 {
+		fmt.Fprintln(std.err, "usage: unalias [-a] name ...")
+		return 2
+	}
+	status := 0
+	for _, n := range args[1:] {
+		if n == "-a" {
+			s.aliases = map[string]string{}
+			continue
+		}
+		if _, ok := s.aliases[n]; !ok {
+			fmt.Fprintf(std.err, "sara: unalias: %s: not found\n", n)
+			status = 1
+		}
+		delete(s.aliases, n)
+	}
+	return status
+}
+
+func builtinSource(s *Shell, args []string, std stdio) int {
+	if len(args) < 2 {
+		fmt.Fprintf(std.err, "sara: %s: filename argument required\n", args[0])
+		return 2
+	}
+	f, err := os.Open(args[1])
+	if err != nil {
+		fmt.Fprintf(std.err, "%ssara: %s: %v%s\n", red, args[1], unwrapPathErr(err), reset)
+		return 1
+	}
+	defer f.Close()
+	if s.sourceDepth >= 64 {
+		fmt.Fprintln(std.err, "sara: source: too deeply nested")
+		return 1
+	}
+	s.sourceDepth++
+	defer func() { s.sourceDepth-- }()
+	s.RunScript(f)
+	return s.LastStatus
+}
+
+func builtinHistory(s *Shell, args []string, std stdio) int {
+	if s.History == nil {
+		return 0
+	}
+	lines := s.History.Lines
+	start := 0
+	if len(args) > 1 {
+		if args[1] == "-c" {
+			s.History.Clear()
+			return 0
+		}
+		n, err := strconv.Atoi(args[1])
+		if err != nil || n < 0 {
+			fmt.Fprintln(std.err, "usage: history [-c] [n]")
+			return 2
+		}
+		start = max(0, len(lines)-n)
+	}
+	for i := start; i < len(lines); i++ {
+		fmt.Fprintf(std.out, "%5d  %s\n", i+1, lines[i])
+	}
+	return 0
+}
+
+func builtinExec(s *Shell, args []string, std stdio) int {
+	if len(args) < 2 {
+		return 0
+	}
+	path, err := exec.LookPath(args[1])
+	if err != nil {
+		fmt.Fprintf(std.err, "%ssara: exec: %s: not found%s\n", red, args[1], reset)
+		return 127
+	}
+	if s.jobControl {
+		s.setTermios(s.tmodes)
+	}
+	err = syscall.Exec(path, args[1:], os.Environ())
+	fmt.Fprintf(std.err, "sara: exec: %s: %v\n", args[1], err)
+	return 126
+}
+
+// --- job control ---
+
+func builtinJobs(s *Shell, args []string, std stdio) int {
+	s.ReapJobs()
+	long := len(args) > 1 && args[1] == "-l"
+	for i, j := range s.jobs {
+		mark := " "
+		if i == len(s.jobs)-1 {
+			mark = "+"
+		}
+		state := "Running"
+		if j.stopped() {
+			state = "Stopped"
+		}
+		if long {
+			fmt.Fprintf(std.out, "[%d]%s %d %-10s %s\n", j.ID, mark, j.Pgid, state, j.Text)
+		} else {
+			fmt.Fprintf(std.out, "[%d]%s  %-22s %s\n", j.ID, mark, state, j.Text)
+		}
+	}
+	return 0
+}
+
+func jobArg(args []string) string {
+	if len(args) > 1 {
+		return args[1]
+	}
+	return ""
+}
+
+func builtinFg(s *Shell, args []string, std stdio) int {
+	if !s.jobControl {
+		fmt.Fprintln(std.err, "sara: fg: no job control")
+		return 1
+	}
+	job, err := s.findJob(jobArg(args))
+	if err != nil {
+		fmt.Fprintf(std.err, "sara: fg: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(std.out, job.Text)
+	// Restore the job's terminal modes while we still own the terminal.
+	if job.tmodes != nil {
+		s.setTermios(job.tmodes)
+	}
+	s.giveTerminal(job.Pgid)
+	s.continueJob(job)
+	return s.waitForeground(job)
+}
+
+func builtinBg(s *Shell, args []string, std stdio) int {
+	if !s.jobControl {
+		fmt.Fprintln(std.err, "sara: bg: no job control")
+		return 1
+	}
+	job, err := s.findJob(jobArg(args))
+	if err != nil {
+		fmt.Fprintf(std.err, "sara: bg: %v\n", err)
+		return 1
+	}
+	if !job.stopped() {
+		fmt.Fprintf(std.err, "sara: bg: job %d already in background\n", job.ID)
+		return 0
+	}
+	s.continueJob(job)
+	fmt.Fprintf(std.out, "[%d]+ %s &\n", job.ID, job.Text)
+	return 0
+}
+
+func builtinWait(s *Shell, args []string, std stdio) int {
+	targets := s.jobs
+	if len(args) > 1 {
+		targets = nil
+		for _, a := range args[1:] {
+			j, err := s.findJob(a)
+			if err != nil {
+				fmt.Fprintf(std.err, "sara: wait: %v\n", err)
+				return 127
+			}
+			targets = append(targets, j)
+		}
+	}
+	status := 0
+	for _, j := range append([]*Job(nil), targets...) {
+		s.waitJob(j)
+		status = j.status()
+		if j.done() {
+			s.removeJob(j)
+		}
+	}
+	return status
+}
+
+var signals = map[string]syscall.Signal{
+	"HUP": syscall.SIGHUP, "INT": syscall.SIGINT, "QUIT": syscall.SIGQUIT,
+	"KILL": syscall.SIGKILL, "USR1": syscall.SIGUSR1, "USR2": syscall.SIGUSR2,
+	"TERM": syscall.SIGTERM, "CONT": syscall.SIGCONT, "STOP": syscall.SIGSTOP,
+	"TSTP": syscall.SIGTSTP, "WINCH": syscall.SIGWINCH,
+}
+
+func parseSignal(s string) (syscall.Signal, bool) {
+	if n, err := strconv.Atoi(s); err == nil && n >= 0 && n < 65 {
+		return syscall.Signal(n), true
+	}
+	sig, ok := signals[strings.TrimPrefix(strings.ToUpper(s), "SIG")]
+	return sig, ok
+}
+
+func builtinKill(s *Shell, args []string, std stdio) int {
+	args = args[1:]
+	sig := syscall.SIGTERM
+	if len(args) > 0 && args[0] == "-l" {
+		names := make([]string, 0, len(signals))
+		for n := range signals {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		fmt.Fprintln(std.out, strings.Join(names, " "))
+		return 0
+	}
+	if len(args) > 1 && args[0] == "-s" {
+		args = append([]string{"-" + args[1]}, args[2:]...)
+	}
+	if len(args) > 0 && strings.HasPrefix(args[0], "-") && len(args[0]) > 1 {
+		var ok bool
+		if sig, ok = parseSignal(args[0][1:]); !ok {
+			fmt.Fprintf(std.err, "sara: kill: %s: invalid signal\n", args[0][1:])
+			return 1
+		}
+		args = args[1:]
+	}
+	if len(args) == 0 {
+		fmt.Fprintln(std.err, "usage: kill [-SIGNAL] pid | %job ...")
+		return 2
+	}
+	status := 0
+	for _, a := range args {
+		var pid int
+		var job *Job
+		if strings.HasPrefix(a, "%") {
+			j, err := s.findJob(a)
+			if err != nil {
+				fmt.Fprintf(std.err, "sara: kill: %v\n", err)
+				status = 1
+				continue
+			}
+			job, pid = j, -j.Pgid
+		} else if n, err := strconv.Atoi(a); err == nil {
+			pid = n
+		} else {
+			fmt.Fprintf(std.err, "sara: kill: %s: arguments must be process or job IDs\n", a)
+			status = 1
+			continue
+		}
+		if err := syscall.Kill(pid, sig); err != nil {
+			fmt.Fprintf(std.err, "sara: kill: (%s) - %v\n", a, err)
+			status = 1
+			continue
+		}
+		// A stopped job can't act on most signals until it runs again.
+		if job != nil && job.stopped() && sig != syscall.SIGSTOP && sig != syscall.SIGTSTP {
+			s.continueJob(job)
+		}
+	}
+	return status
+}
+
+func shellQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
 }
 
 func validName(s string) bool {

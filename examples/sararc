@@ -1,0 +1,13 @@
+# Example ~/.sararc — copy it with:  cp examples/sararc ~/.sararc
+# Runs at the start of every interactive sara session.
+
+# Aliases
+alias ll='ls -la'
+alias la='ls -A'
+alias gs='git status'
+alias gd='git diff'
+alias ..='cd ..'
+
+# Environment
+export EDITOR=nvim
+export PATH="$HOME/.local/bin:$HOME/go/bin:$PATH"

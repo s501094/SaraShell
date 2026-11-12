@@ -24,10 +24,32 @@ echo 'pwd' | ./sara    # script from stdin
 - Ctrl+C cancels the line or kills the running command — never the shell
 - Prompt `user@host:~/dir$`, with `$` red after a failing command
 
+## Stage 2 — Daily-usable ✅
+
+- **Chaining:** `a; b`, `a && b`, `a || b`
+- **Globbing:** `*.go`, `?.txt`, `[ab]*`, `**/*.go` (recursive). Dotfiles only
+  match patterns that start with `.`; quoted patterns stay literal; no match
+  passes the word through unchanged (like bash)
+- **Job control:** `cmd &`, Ctrl+Z, `jobs [-l]`, `fg [%n]`, `bg [%n]`,
+  `kill [-SIG] %n|pid`, `wait`, `$!`. Background chains like
+  `make && ./run &` work as a single job
+- **History** saved to `~/.local/share/sara/history`, shared between sessions,
+  deduplicated. Up/Down filters by what you've typed (fish-style), Ctrl+R
+  searches. Start a command with a space to keep it out of history.
+  `history [n]`, `history -c`
+- **Aliases:** `alias ll='ls -la'`, `unalias`, `type ll`
+- **Config:** `~/.sararc` runs at startup (see `examples/sararc`);
+  `source file` / `. file`
+- **More redirects:** `2>&1`, `>&2`, `&>`, `&>>`
+- `FOO=bar cmd` sets a variable for one command; `FOO=bar` alone sets it
+- Run scripts: `sara script.sh`, or a `#!/path/to/sara` shebang
+- Builtins added: `exec`, `true`, `false`
+- Word movement: Ctrl/Alt+Left/Right, Alt+D, Alt+Backspace
+- Terminal modes are restored after every program, so a crashed TUI app
+  can't leave the prompt broken
+
 ## Roadmap
 
-- **Stage 2 — Daily-usable:** persistent history, globbing (`*.go`), `&&` `||` `;`,
-  job control (`&`, `fg`, `bg`, Ctrl+Z), aliases, `~/.sararc`
 - **Stage 3 — Fish-like:** syntax highlighting, autosuggestions, richer
   completions, scripting (`if`/`for`/`function`), git-aware prompt
 
@@ -35,9 +57,10 @@ echo 'pwd' | ./sara    # script from stdin
 
 ```
 cmd/sara/          entry point, signal setup, REPL loop
-internal/lexer/    quoting, escapes, expansion, operators
-internal/parser/   tokens -> pipeline of commands + redirects
-internal/shell/    execution, builtins, prompt, completion
-internal/line/     raw-mode line editor
+internal/lexer/    quoting, escapes, operators (no expansion)
+internal/parser/   tokens -> lists of && / || chains of pipelines
+internal/shell/    execution, jobs, expansion/globbing, builtins, completion
+internal/line/     raw-mode line editor, history search
+internal/history/  persistent history file
 legacy/            original Python version
 ```

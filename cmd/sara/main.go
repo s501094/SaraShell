@@ -2,72 +2,80 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"golang.org/x/term"
 
+	"github.com/s501094/sara/internal/history"
 	"github.com/s501094/sara/internal/line"
 	"github.com/s501094/sara/internal/shell"
 )
 
 func main() {
 	sh := shell.New()
-
-	// sara -c "command"
-	if len(os.Args) > 2 && os.Args[1] == "-c" {
+	switch {
+	case len(os.Args) > 2 && os.Args[1] == "-c": // sara -c 'command'
 		sh.RunLine(os.Args[2])
-		os.Exit(sh.LastStatus)
+	case len(os.Args) > 1: // sara script.sh
+		f, err := os.Open(os.Args[1])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "sara:", err)
+			os.Exit(127)
+		}
+		sh.RunScript(f)
+	case !term.IsTerminal(int(os.Stdin.Fd())): // echo 'ls' | sara
+		sh.RunScript(os.Stdin)
+	default:
+		interactive(sh)
 	}
+	os.Exit(sh.Status())
+}
 
-	// The shell must survive Ctrl+C / Ctrl+\ while a child runs; the child
-	// still gets the default behaviour because handlers reset on exec.
+func interactive(sh *shell.Shell) {
+	// Catch (and ignore) terminal signals in the shell itself. Unlike
+	// signal.Ignore, caught signals reset to default in child processes,
+	// so Ctrl+C / Ctrl+Z still work on the programs you run.
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU)
 	go func() {
 		for range sigs {
 		}
 	}()
-	// No job control yet (stage 2): keep Ctrl+Z from stopping the shell.
-	signal.Ignore(syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU)
-
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		runScript(sh, os.Stdin)
-		os.Exit(sh.LastStatus)
+	if err := sh.EnableJobControl(); err != nil {
+		fmt.Fprintln(os.Stderr, "sara: job control disabled:", err)
 	}
+
+	hist := history.Load(history.DefaultPath(), 10000)
+	sh.History = hist
+	sh.SourceRC()
 
 	ed := line.New()
 	ed.Complete = sh.Complete
+	ed.History = hist
 	for !sh.Exited {
+		sh.ReapJobs()
 		input, err := ed.ReadLine(sh.Prompt())
 		switch {
 		case errors.Is(err, line.ErrInterrupt):
 			sh.LastStatus = 130
 			continue
 		case errors.Is(err, io.EOF):
-			os.Exit(sh.LastStatus)
+			sh.RunLine("exit") // warns once about stopped jobs
+			continue
 		case err != nil:
 			fmt.Fprintln(os.Stderr, "sara:", err)
 			os.Exit(1)
 		}
-		ed.AddHistory(input)
+		// A leading space keeps a command out of history.
+		if !strings.HasPrefix(input, " ") {
+			hist.Add(input)
+		}
 		sh.RunLine(input)
-	}
-	os.Exit(sh.ExitCode)
-}
-
-// runScript executes lines from a non-terminal stdin (pipes, files).
-func runScript(sh *shell.Shell, r io.Reader) {
-	sc := bufio.NewScanner(r)
-	for sc.Scan() && !sh.Exited {
-		sh.RunLine(sc.Text())
-	}
-	if sh.Exited {
-		os.Exit(sh.ExitCode)
 	}
 }
