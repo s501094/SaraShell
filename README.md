@@ -31,13 +31,21 @@ echo 'pwd' | ./sara    # script from stdin
   match patterns that start with `.`; quoted patterns stay literal; no match
   passes the word through unchanged (like bash)
 - **Job control:** `cmd &`, Ctrl+Z, `jobs [-l]`, `fg [%n]`, `bg [%n]`,
-  `kill [-SIG] %n|pid`, `wait`, `$!`. Background chains like
+  `kill [-SIG] %n|pid`, `wait`, `disown`, `$!`. Background chains like
   `make && ./run &` work as a single job
 - **History** saved to `~/.local/share/sara/history`, shared between sessions,
   deduplicated. Up/Down filters by what you've typed (fish-style), Ctrl+R
   searches. Start a command with a space to keep it out of history.
   `history [n]`, `history -c`
 - **Aliases:** `alias ll='ls -la'`, `unalias`, `type ll`
+- **Variables:** `NAME=value` makes a shell variable that child processes
+  don't see; `export NAME` (or `export NAME=value`) passes it on. `set`
+  lists shell variables. Scripts get `$0`, `$1`–`$9`, `${10}`, `$#`, `$*`,
+  `$@` / `"$@"`; `set -- a b` replaces them
+- **Command substitution:** `$(cmd)` and `` `cmd` ``, nestable. Unquoted
+  output splits into separate arguments; `"$(cmd)"` stays one
+- Builtins in a pipeline that would change the shell (`cd`, `exit`,
+  `export x=1`, ...) run in a subshell, like bash
 - **Config:** `~/.sararc` runs at startup (see `examples/sararc`);
   `source file` / `. file`
 - **More redirects:** `2>&1`, `>&2`, `&>`, `&>>`
@@ -45,6 +53,11 @@ echo 'pwd' | ./sara    # script from stdin
 - Run scripts: `sara script.sh`, or a `#!/path/to/sara` shebang
 - Builtins added: `exec`, `true`, `false`
 - Word movement: Ctrl/Alt+Left/Right, Alt+D, Alt+Backspace
+- Exiting hangs up stopped jobs; closing the terminal hangs up all jobs
+  (except disowned ones)
+- Bracketed paste: pasted newlines are inserted (shown as ↵), never run
+  until you press Enter. Wide characters (CJK, emoji) and terminal
+  resizes are handled
 - Terminal modes are restored after every program, so a crashed TUI app
   can't leave the prompt broken
 
