@@ -17,6 +17,7 @@ const (
 	Or                   // ||
 	Semi                 // ; or newline
 	Amp                  // &
+	ArithCmd             // (( expr )) at the start of a command; Text is expr
 	RedirOut             // >   1>
 	RedirAppend          // >>  1>>
 	RedirIn              // <
@@ -28,7 +29,7 @@ const (
 	OutToErr             // >&2  1>&2
 )
 
-var kindNames = [...]string{"word", "|", "&&", "||", ";", "&", ">", ">>", "<", "2>", "2>>", "&>", "&>>", "2>&1", ">&2"}
+var kindNames = [...]string{"word", "|", "&&", "||", ";", "&", "((", ">", ">>", "<", "2>", "2>>", "&>", "&>>", "2>&1", ">&2"}
 
 func (k Kind) String() string { return kindNames[k] }
 
@@ -45,6 +46,7 @@ const (
 	Var                   // $NAME, ${NAME}, $?, $!, $$, $#, $@, $*, $0-$9
 	Tilde                 // leading ~
 	Cmd                   // $(...) or `...`; Text is the inner script
+	Arith                 // $((...)); Text is the expression
 )
 
 type Part struct {
@@ -71,6 +73,8 @@ func (w Word) String() string {
 		switch p.Kind {
 		case Tilde:
 			b.WriteByte('~')
+		case Arith:
+			b.WriteString("$((" + p.Text + "))")
 		case Cmd:
 			if p.Quoted {
 				b.WriteString(`"$(` + p.Text + `)"`)
@@ -101,8 +105,9 @@ func (w Word) String() string {
 
 type Token struct {
 	Kind     Kind
-	Word     Word // for Word tokens
-	Pos, End int  // rune offsets into the source line
+	Word     Word   // for Word tokens
+	Text     string // for ArithCmd
+	Pos, End int    // rune offsets into the source line
 }
 
 var (
@@ -218,11 +223,12 @@ func Lex(line string) ([]Token, error) {
 					i++
 					lit(string(r[i]), true)
 				case r[i] == '$' && i+1 < len(r) && r[i+1] == '(':
-					end := matchParen(r, i+1)
+					p, end := dollarParen(r, i)
 					if end < 0 {
 						return nil, ErrUnterminatedSubst
 					}
-					word = append(word, Part{Kind: Cmd, Text: string(r[i+2 : end]), Quoted: true})
+					p.Quoted = true
+					word = append(word, p)
 					i = end
 				case r[i] == '`':
 					text, end := backtick(r, i)
@@ -255,11 +261,22 @@ func Lex(line string) ([]Token, error) {
 				lit(string(r[i]), true)
 			}
 		case c == '$' && i+1 < len(r) && r[i+1] == '(':
-			end := matchParen(r, i+1)
+			p, end := dollarParen(r, i)
 			if end < 0 {
 				return nil, ErrUnterminatedSubst
 			}
-			word = append(word, Part{Kind: Cmd, Text: string(r[i+2 : end])})
+			word = append(word, p)
+			i = end
+		case atStart && at(i, "(("):
+			end := matchParen(r, i)
+			if end < 0 {
+				return nil, ErrUnterminatedSubst
+			}
+			if matchParen(r, i+1) != end-1 { // ( (a) ): not arithmetic
+				lit("(", false)
+				break
+			}
+			toks = append(toks, Token{Kind: ArithCmd, Text: string(r[i+2 : end-1]), Pos: i, End: end + 1})
 			i = end
 		case c == '`':
 			text, end := backtick(r, i)
@@ -308,6 +325,19 @@ func varRef(r []rune, i int) (Part, int, bool) {
 		return Part{Kind: Var, Text: string(r[j:k])}, k, true
 	}
 	return Part{}, 0, false
+}
+
+// dollarParen parses $((expr)) or $(script) at r[i] == '$' and returns the
+// part and the index of its last ')', or -1 if it's unterminated.
+func dollarParen(r []rune, i int) (Part, int) {
+	end := matchParen(r, i+1)
+	if end < 0 {
+		return Part{}, -1
+	}
+	if i+2 < len(r) && r[i+2] == '(' && matchParen(r, i+2) == end-1 {
+		return Part{Kind: Arith, Text: string(r[i+3 : end-1])}, end
+	}
+	return Part{Kind: Cmd, Text: string(r[i+2 : end])}, end
 }
 
 // matchParen returns the index of the ')' closing the '(' at r[open],

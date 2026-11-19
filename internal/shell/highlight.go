@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/s501094/sara/internal/parser"
 )
 
 // role is what a character on the command line is, for coloring.
@@ -21,6 +23,7 @@ const (
 	rRedirect
 	rEnd // ; | & newline
 	rComment
+	rKeyword
 
 	underline role = 0x80 // flag: an existing path
 )
@@ -74,6 +77,8 @@ func (s *Shell) style(ro role) string {
 		seq = t.End
 	case rComment:
 		seq = t.Comment
+	case rKeyword:
+		seq = t.Keyword
 	default:
 		seq = t.Normal
 	}
@@ -105,6 +110,7 @@ func (s *Shell) highlightRoles(line string) []role {
 	}
 
 	cmdPos, redirTarget := true, false
+	forState := 0 // 1: after "for" (variable next), 2: "in" next
 	for i := 0; i < len(r); {
 		c := r[i]
 		switch {
@@ -137,15 +143,55 @@ func (s *Shell) highlightRoles(line string) []role {
 			cmdPos, redirTarget = true, false
 			continue
 		}
+		if cmdPos && at(i, "((") { // arithmetic command
+			end := i + substLen(append([]rune{'$'}, r[i:]...), 0) - 1
+			mark(i, end, rOperator)
+			i, cmdPos = end, false
+			continue
+		}
+		if kw := plainWordAt(r, i); kw != "" && (cmdPos && parser.IsReserved(kw) || forState == 2 && kw == "in") {
+			mark(i, i+len([]rune(kw)), rKeyword)
+			i += len([]rune(kw))
+			switch kw {
+			case "for":
+				forState, cmdPos = 1, false
+			case "function":
+				cmdPos = false
+			case "in":
+				forState = 0
+			case "fi", "done", "}":
+				cmdPos = false
+			}
+			continue
+		}
+		if forState == 1 { // the loop variable
+			end := s.highlightWord(r, i, roles, false, false)
+			i, forState = end, 2
+			continue
+		}
+		forState = 0
 		end := s.highlightWord(r, i, roles, cmdPos, redirTarget)
 		if redirTarget {
 			redirTarget = false
-		} else if cmdPos && !isAssignmentAt(r, i) {
-			cmdPos = false
+		} else if cmdPos && !isAssignmentAt(r, i) && !strings.HasSuffix(plainWordAt(r, i), "()") {
+			cmdPos = false // (a "name()" definition is followed by its { body)
 		}
 		i = end
 	}
 	return roles
+}
+
+// plainWordAt returns the word at r[i] if it is plain text (no quotes,
+// $ or escapes), else "".
+func plainWordAt(r []rune, i int) string {
+	j := i
+	for j < len(r) && !isWordBreak(r[j]) {
+		if strings.ContainsRune("'\"\\$`", r[j]) {
+			return ""
+		}
+		j++
+	}
+	return string(r[i:j])
 }
 
 func redirAt(r []rune, i int) (int, bool) {
@@ -264,7 +310,7 @@ func (s *Shell) highlightWord(r []rune, start int, roles []role, cmdPos, redirTa
 	case cmdPos && isAssignmentAt(r, start):
 		ro = rParam
 	case cmdPos:
-		if dynamic || s.commandExists(word) {
+		if dynamic || s.commandExists(word) || strings.HasSuffix(word, "()") {
 			ro = rCommand
 		} else {
 			ro = rError

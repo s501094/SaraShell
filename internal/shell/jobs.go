@@ -25,6 +25,7 @@ type stage struct {
 	done    bool
 	stopped bool
 	status  int
+	signal  syscall.Signal // set if the process was killed by a signal
 }
 
 // Job is a running or stopped pipeline.
@@ -100,6 +101,7 @@ func (j *Job) update(pid int, ws syscall.WaitStatus) {
 			st.done, st.stopped, st.status = true, false, ws.ExitStatus()
 		case ws.Signaled():
 			st.done, st.stopped, st.status = true, false, 128+int(ws.Signal())
+			st.signal = ws.Signal()
 		}
 		return
 	}
@@ -127,9 +129,10 @@ func (j *Job) collectBuiltins(block bool) {
 // startJob starts every command of a pipeline, connected by pipes.
 func (s *Shell) startJob(p parser.Pipeline, text string, fg bool) *Job {
 	job := &Job{Text: text}
-	in := os.Stdin
+	base := s.base()
+	in := base.in
 	for i, c := range p {
-		out := os.Stdout
+		out := base.out
 		var nextIn *os.File
 		if i < len(p)-1 {
 			r, w, err := os.Pipe()
@@ -142,15 +145,28 @@ func (s *Shell) startJob(p parser.Pipeline, text string, fg bool) *Job {
 		}
 		// Files the parent closes once the stage has its own copies.
 		var owned []*os.File
-		if in != os.Stdin {
+		if in != base.in {
 			owned = append(owned, in)
 		}
-		if out != os.Stdout {
+		if out != base.out {
 			owned = append(owned, out)
 		}
-		std := stdio{in, out, os.Stderr}
-		args, assigns := s.expandCommand(c)
-		files, err := s.applyRedirs(c.Redirs, &std)
+		std := stdio{in, out, base.err}
+		var args, assigns []string
+		var err error
+		if c.Compound != nil {
+			// A compound command in a pipeline runs in a subshell.
+			args, err = s.subshellArgv(c.Compound.String())
+		} else {
+			s.expandFailed = false
+			if args, assigns = s.expandCommand(c); s.expandFailed {
+				err = errors.New("expansion failed")
+			}
+		}
+		var files []*os.File
+		if err == nil {
+			files, err = s.applyRedirs(c.Redirs, &std)
+		}
 		owned = append(owned, files...)
 		switch {
 		case err != nil:
@@ -168,8 +184,12 @@ func (s *Shell) startJob(p parser.Pipeline, text string, fg bool) *Job {
 }
 
 func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []*os.File, fg, inPipeline bool) {
-	if b, ok := builtins[args[0]]; ok && inPipeline && !pipeSafe(args) {
+	_, isFunc := s.funcs[args[0]]
+	b, isBuiltin := builtins[args[0]]
+	switch {
+	case isFunc || isBuiltin && inPipeline && !pipeSafe(args):
 		// Run it in a child sara so it can't change this shell's state.
+		// (Functions only get here as part of a pipeline or background job.)
 		argv, err := s.subshellArgv(quoteCommand(assigns, args))
 		if err != nil {
 			closeAll(owned)
@@ -178,7 +198,7 @@ func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []
 			return
 		}
 		args, assigns = argv, nil
-	} else if ok {
+	case isBuiltin:
 		st := &stage{ch: make(chan int, 1)}
 		job.stages = append(job.stages, st)
 		go func() {
@@ -284,6 +304,13 @@ func (s *Shell) waitJob(job *Job) {
 // waitForeground waits for a foreground job, then takes the terminal back.
 func (s *Shell) waitForeground(job *Job) int {
 	s.waitJob(job)
+	// If Ctrl+C / Ctrl+\ killed the program, stop any loop running it too,
+	// as bash does: otherwise "while true; do sleep 1; done" can't be quit.
+	for _, st := range job.stages {
+		if st.signal == syscall.SIGINT || st.signal == syscall.SIGQUIT {
+			s.Interrupt()
+		}
+	}
 	if s.jobControl && job.Pgid != 0 {
 		s.giveTerminal(s.pgid)
 		if job.stopped() {
@@ -309,7 +336,7 @@ func (s *Shell) waitForeground(job *Job) int {
 // so they can be stopped, resumed and killed as one job.
 func (s *Shell) launchBackground(ao parser.AndOr, text string) int {
 	var job *Job
-	if len(ao.Pipes) == 1 && !s.hasBuiltin(ao.Pipes[0]) {
+	if len(ao.Pipes) == 1 && !ao.Bang[0] && !s.needsSubshell(ao.Pipes[0]) {
 		job = s.startJob(ao.Pipes[0], text, false)
 	} else {
 		argv, err := s.subshellArgv(ao.String())
@@ -334,13 +361,18 @@ func (s *Shell) launchBackground(ao parser.AndOr, text string) int {
 	return 0
 }
 
-func (s *Shell) hasBuiltin(p parser.Pipeline) bool {
+// needsSubshell reports whether a background pipeline contains something
+// only a shell can run: a builtin, a function or a compound command.
+func (s *Shell) needsSubshell(p parser.Pipeline) bool {
 	for _, c := range p {
+		if c.Compound != nil {
+			return true
+		}
 		for _, w := range c.Words {
 			if _, _, ok := splitAssignment(w); ok {
 				continue
 			}
-			if name, ok := w.Literal(); ok && builtins[name] != nil {
+			if name, ok := w.Literal(); ok && (builtins[name] != nil || s.funcs[name] != nil) {
 				return true
 			}
 			break

@@ -58,6 +58,11 @@ func (s *Shell) commandCandidates(prefix string) []string {
 			seen[a] = true
 		}
 	}
+	for f := range s.funcs {
+		if strings.HasPrefix(f, prefix) {
+			seen[f] = true
+		}
+	}
 	// First Tab may have to wait for the background index to finish.
 	s.cmds.ensure(os.Getenv("PATH"), 0)
 	s.cmds.wait()

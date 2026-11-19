@@ -70,8 +70,23 @@ echo 'pwd' | ./sara    # script from stdin
   existing paths are underlined. Set `NO_COLOR=1` to turn it off.
 - Command lookups use an index of `$PATH` built in the background, so
   highlighting stays instant even with slow `/mnt/c` directories under WSL.
-- ⬜ autosuggestions, richer completions, scripting (`if`/`for`/`function`),
-  git-aware prompt
+- ✅ **Autosuggestions:** the newest matching history entry appears dimmed
+  after the cursor. → / Ctrl+F / End accept it, Alt+F / Ctrl+→ one word
+- ✅ **Scripting:**
+  - `if … then … elif … else … fi`, `while`, `until`,
+    `for x in …; do … done` (`for x; do` loops over `"$@"`), `{ …; }`,
+    `!`, `break [n]`, `continue [n]`
+  - Functions: `name() { …; }` or `function name { …; }`, with `$1…`,
+    `local`, `return [n]`. They work in pipelines and background jobs
+  - Arithmetic: `$((…))` and `((…))` with the usual C operators,
+    `++`/`--`, `+=` etc., `?:`
+  - Builtins: `test` / `[`, `read [-r] [-p prompt] [names]`, `shift`, `:`
+  - Redirects on whole blocks: `while read l; do …; done < file`,
+    `for …; done | sort`
+  - Unfinished input (open `if`, trailing `|`, open quote) continues on a
+    `> ` prompt. Multi-line commands are saved to history as one entry
+  - Ctrl+C stops a running loop, not just the current command
+- ⬜ git-aware prompt, richer completions
 
 ## Layout
 

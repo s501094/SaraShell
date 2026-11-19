@@ -174,6 +174,9 @@ func (s *Shell) commandExists(name string) bool {
 	if _, ok := s.aliases[name]; ok {
 		return true
 	}
+	if _, ok := s.funcs[name]; ok {
+		return true
+	}
 	if strings.Contains(name, "/") {
 		return isExecutable(name)
 	}

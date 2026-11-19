@@ -48,9 +48,12 @@ func interactive(sh *shell.Shell) {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGHUP)
 	go func() {
 		for sig := range sigs {
-			if sig == syscall.SIGHUP { // terminal closed: take every job with us
+			switch sig {
+			case syscall.SIGHUP: // terminal closed: take every job with us
 				sh.HangupJobs(true)
 				os.Exit(128 + int(syscall.SIGHUP))
+			case syscall.SIGINT: // Ctrl+C while the shell runs a loop
+				sh.Interrupt()
 			}
 		}
 	}()
@@ -58,6 +61,7 @@ func interactive(sh *shell.Shell) {
 		fmt.Fprintln(os.Stderr, "sara: job control disabled:", err)
 	}
 
+	sh.Interactive = true
 	hist := history.Load(history.DefaultPath(), 10000)
 	sh.History = hist
 	sh.SourceRC()
@@ -90,10 +94,27 @@ func interactive(sh *shell.Shell) {
 			fmt.Fprintln(os.Stderr, "sara:", err)
 			os.Exit(1)
 		}
+		// Keep reading while a construct is open (if ... fi, a trailing |).
+		for sh.Incomplete(input) {
+			more, err := ed.ReadLine("> ")
+			if err != nil { // Ctrl+C or Ctrl+D abandons the whole command
+				if errors.Is(err, io.EOF) {
+					fmt.Fprintln(os.Stderr, "sara: unexpected end of input")
+				}
+				input = ""
+				sh.LastStatus = 130
+				break
+			}
+			input += "\n" + more
+		}
+		if strings.TrimSpace(input) == "" {
+			continue
+		}
 		// A leading space keeps a command out of history.
 		if !strings.HasPrefix(input, " ") {
 			hist.Add(input)
 		}
+		sh.ClearInterrupt()
 		sh.RunLine(input)
 	}
 	sh.HangupJobs(false)

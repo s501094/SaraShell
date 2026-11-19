@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -43,5 +44,20 @@ func TestSuggest(t *testing.T) {
 	}
 	if got := h.Suggest(""); got != "" {
 		t.Fatalf("empty prefix: %q", got)
+	}
+}
+
+func TestMultiLineEntries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h")
+	h := Load(path, 100)
+	h.Add("if true\nthen echo hi\nfi")
+	h.Add(`printf 'a\nb'`) // a literal backslash-n stays as typed
+	again := Load(path, 100)
+	if len(again.Lines) != 2 || again.Lines[0] != "if true\nthen echo hi\nfi" || again.Lines[1] != `printf 'a\nb'` {
+		t.Fatalf("got %q", again.Lines)
+	}
+	data, _ := os.ReadFile(path)
+	if strings.Count(string(data), "\n") != 2 {
+		t.Fatalf("each entry should be one line in the file: %q", data)
 	}
 }

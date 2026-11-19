@@ -60,9 +60,10 @@ func pipeSafe(args []string) bool {
 }
 
 // varPrelude is prepended to subshell scripts to recreate the shell
-// variables, which (unlike exported ones) the child can't inherit.
+// variables and functions, which (unlike exported variables) the child
+// can't inherit.
 func (s *Shell) varPrelude() string {
-	if len(s.vars) == 0 {
+	if len(s.vars) == 0 && len(s.funcs) == 0 {
 		return ""
 	}
 	names := make([]string, 0, len(s.vars))
@@ -73,6 +74,14 @@ func (s *Shell) varPrelude() string {
 	var b strings.Builder
 	for _, n := range names {
 		b.WriteString(n + "=" + shellQuote(s.vars[n]) + "; ")
+	}
+	fnames := make([]string, 0, len(s.funcs))
+	for n := range s.funcs {
+		fnames = append(fnames, n)
+	}
+	sort.Strings(fnames)
+	for _, n := range fnames {
+		b.WriteString(n + "() " + s.funcs[n].body.String() + "; ")
 	}
 	return b.String()
 }

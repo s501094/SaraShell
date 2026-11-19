@@ -120,6 +120,9 @@ func (s *Shell) expandWord(w lexer.Word) []string {
 			v := s.lookupVar(p.Text)
 			keep = keep || p.Quoted
 			add(v, escapeGlob(v))
+		case lexer.Arith:
+			v := s.arithExpand(p.Text)
+			add(v, escapeGlob(v))
 		case lexer.Cmd:
 			out := s.cmdSubst(p.Text)
 			if p.Quoted {
@@ -163,6 +166,18 @@ func (s *Shell) expandWord(w lexer.Word) []string {
 
 func startsWithSpace(s string) bool { return s != "" && strings.ContainsRune(" \t\n", rune(s[0])) }
 func endsWithSpace(s string) bool   { return s != "" && strings.ContainsRune(" \t\n", rune(s[len(s)-1])) }
+
+// arithExpand evaluates $((expr)). Errors are reported and abort the
+// command, like bash.
+func (s *Shell) arithExpand(expr string) string {
+	v, err := s.arith(expr)
+	if err != nil {
+		s.errorf("$((%s)): %v", expr, err)
+		s.expandFailed = true
+		return ""
+	}
+	return strconv.FormatInt(v, 10)
+}
 
 // cmdSubst runs script in a subshell and returns its output with trailing
 // newlines removed. Its exit status is kept in substStatus.
@@ -223,6 +238,8 @@ func (s *Shell) expandString(w lexer.Word) string {
 			b.WriteString(s.lookupVar(p.Text))
 		case lexer.Cmd:
 			b.WriteString(s.cmdSubst(p.Text))
+		case lexer.Arith:
+			b.WriteString(s.arithExpand(p.Text))
 		}
 	}
 	return b.String()

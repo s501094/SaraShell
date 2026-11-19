@@ -13,10 +13,10 @@ import (
 // under the input:
 //
 //	c command  E error  p param  o option  q quote  e escape
-//	$ operator r redirect ; end  # comment  . none   (uppercase U = underlined)
+//	$ operator r redirect ; end  # comment  k keyword . none   (uppercase U = underlined)
 func roleString(roles []role) string {
 	letters := map[role]byte{rNone: '.', rCommand: 'c', rError: 'E', rParam: 'p', rOption: 'o',
-		rQuote: 'q', rEscape: 'e', rOperator: '$', rRedirect: 'r', rEnd: ';', rComment: '#'}
+		rQuote: 'q', rEscape: 'e', rOperator: '$', rRedirect: 'r', rEnd: ';', rComment: '#', rKeyword: 'k'}
 	var b strings.Builder
 	for _, ro := range roles {
 		if ro&underline != 0 {
@@ -59,6 +59,12 @@ func TestHighlightRoles(t *testing.T) {
 		{`echo "a$(pwd)"`, `cccc.qq$$$$$$q`},
 		{`$(which ls) x`, `$$$$$$$$$$$.p`}, // dynamic command: never an error
 		{`echo $(unterminated`, `cccc.$$$$$$$$$$$$$$`},
+		{`if true; then ls; fi`, `kk.cccc;.kkkk.cc;.kk`},
+		{`for x in a b; do echo $x; done`, `kkk.p.kk.p.p;.kk.cccc.$$;.kkkk`},
+		{`while ! false; do :; done`, `kkkkk.k.ccccc;.kk.c;.kkkk`},
+		{`greet() { echo hi; }`, `ccccccc.k.cccc.pp;.k`},
+		{`((i++))`, `$$$$$$$`},
+		{`echo if`, `cccc.pp`}, // only a keyword in command position
 	}
 	for _, tt := range tests {
 		if got := roleString(s.highlightRoles(tt.in)); got != tt.want {

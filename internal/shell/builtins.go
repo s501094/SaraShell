@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/s501094/sara/internal/parser"
 )
 
 type builtin func(s *Shell, args []string, std stdio) int
@@ -16,28 +18,37 @@ var builtins map[string]builtin
 
 func init() {
 	builtins = map[string]builtin{
-		".":       builtinSource,
-		"alias":   builtinAlias,
-		"bg":      builtinBg,
-		"cd":      builtinCd,
-		"echo":    builtinEcho,
-		"disown":  builtinDisown,
-		"exec":    builtinExec,
-		"exit":    builtinExit,
-		"export":  builtinExport,
-		"false":   func(*Shell, []string, stdio) int { return 1 },
-		"fg":      builtinFg,
-		"history": builtinHistory,
-		"jobs":    builtinJobs,
-		"kill":    builtinKill,
-		"pwd":     builtinPwd,
-		"set":     builtinSet,
-		"source":  builtinSource,
-		"true":    func(*Shell, []string, stdio) int { return 0 },
-		"type":    builtinType,
-		"unalias": builtinUnalias,
-		"unset":   builtinUnset,
-		"wait":    builtinWait,
+		".":        builtinSource,
+		":":        func(*Shell, []string, stdio) int { return 0 },
+		"[":        builtinTest,
+		"break":    loopControl(flowBreak, "break"),
+		"continue": loopControl(flowContinue, "continue"),
+		"local":    builtinLocal,
+		"read":     builtinRead,
+		"return":   builtinReturn,
+		"shift":    builtinShift,
+		"test":     builtinTest,
+		"alias":    builtinAlias,
+		"bg":       builtinBg,
+		"cd":       builtinCd,
+		"echo":     builtinEcho,
+		"disown":   builtinDisown,
+		"exec":     builtinExec,
+		"exit":     builtinExit,
+		"export":   builtinExport,
+		"false":    func(*Shell, []string, stdio) int { return 1 },
+		"fg":       builtinFg,
+		"history":  builtinHistory,
+		"jobs":     builtinJobs,
+		"kill":     builtinKill,
+		"pwd":      builtinPwd,
+		"set":      builtinSet,
+		"source":   builtinSource,
+		"true":     func(*Shell, []string, stdio) int { return 0 },
+		"type":     builtinType,
+		"unalias":  builtinUnalias,
+		"unset":    builtinUnset,
+		"wait":     builtinWait,
 	}
 }
 
@@ -193,6 +204,10 @@ func builtinType(s *Shell, args []string, std stdio) int {
 	for _, name := range args[1:] {
 		if v, ok := s.aliases[name]; ok {
 			fmt.Fprintf(std.out, "%s is aliased to `%s'\n", name, v)
+		} else if parser.IsReserved(name) {
+			fmt.Fprintf(std.out, "%s is a shell keyword\n", name)
+		} else if fn, ok := s.funcs[name]; ok {
+			fmt.Fprintf(std.out, "%s is a function\n%s\n", name, fn.body.String())
 		} else if _, ok := builtins[name]; ok {
 			fmt.Fprintf(std.out, "%s is a shell builtin\n", name)
 		} else if p, err := exec.LookPath(name); err == nil {
@@ -277,6 +292,10 @@ func builtinSource(s *Shell, args []string, std stdio) int {
 	s.sourceDepth++
 	defer func() { s.sourceDepth-- }()
 	s.RunScript(f)
+	if s.flow == flowReturn && s.funcDepth == 0 {
+		s.flow = flowNone // return ends the sourced file
+		return s.retStatus
+	}
 	return s.LastStatus
 }
 

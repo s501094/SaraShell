@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -30,11 +31,12 @@ const (
 )
 
 type Shell struct {
-	LastStatus  int
-	substStatus int  // exit status of the last $(...)
-	Exited      bool // set by the exit builtin
-	ExitCode    int
-	History     *history.History
+	LastStatus   int
+	substStatus  int  // exit status of the last $(...)
+	expandFailed bool // an expansion error (bad $((...))) aborts the command
+	Exited       bool // set by the exit builtin
+	ExitCode     int
+	History      *history.History
 
 	// job control (interactive sessions only)
 	jobControl bool
@@ -56,11 +58,23 @@ type Shell struct {
 	stderr      io.Writer
 	cmds        cmdIndex
 	Theme       *theme.Theme // nil disables highlighting
-	args        []string     // $0 followed by positional parameters
+
+	// scripting
+	funcs       map[string]*funcDef
+	flow        flow // pending break / continue / return
+	flowN       int  // loop levels left for break N / continue N
+	retStatus   int
+	loopDepth   int
+	funcDepth   int
+	locals      []map[string]savedVar // one frame per function call
+	io          stdio                 // base streams; zero fields mean os.Std*
+	interrupted atomic.Bool           // Ctrl+C while running: stop loops
+	Interactive bool
+	args        []string // $0 followed by positional parameters
 }
 
 func New() *Shell {
-	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}, vars: map[string]string{}}
+	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}, vars: map[string]string{}, funcs: map[string]*funcDef{}}
 	s.home, _ = os.UserHomeDir()
 	// os/user works without a controlling terminal, unlike getlogin(3).
 	if u, err := user.Current(); err == nil {
@@ -98,25 +112,57 @@ func (s *Shell) Prompt() string {
 		green, s.userName, reset, blue, s.hostName, reset, yellow, cwd, reset, mark)
 }
 
-// RunLine parses and runs one line, updating LastStatus.
+// RunLine parses and runs one line (which may hold several lines of a
+// compound command), updating LastStatus.
 func (s *Shell) RunLine(line string) int {
-	toks, err := lexer.Lex(line)
-	if err == nil {
-		var list parser.List
-		if list, err = parser.Parse(s.expandAliases(toks)); err == nil {
-			src := []rune(line)
-			for _, ao := range list {
-				if s.Exited {
-					break
-				}
-				s.runAndOr(ao, src)
-			}
-			return s.LastStatus
-		}
+	list, err := s.parse(line)
+	if err != nil {
+		s.errorf("%v", err)
+		s.LastStatus = 2
+		return 2
 	}
-	s.errorf("%v", err)
-	s.LastStatus = 2
-	return 2
+	s.runList(list, []rune(line))
+	return s.LastStatus
+}
+
+func (s *Shell) parse(src string) (parser.List, error) {
+	toks, err := lexer.Lex(src)
+	if err != nil {
+		return nil, err
+	}
+	return parser.Parse(s.expandAliases(toks))
+}
+
+// Incomplete reports whether src needs more input: an open quote,
+// $( or compound command, a trailing | or &&, or a trailing backslash.
+func (s *Shell) Incomplete(src string) bool {
+	if n := len(src) - len(strings.TrimRight(src, `\`)); n%2 == 1 {
+		return true
+	}
+	_, err := s.parse(src)
+	return errors.Is(err, parser.ErrIncomplete) ||
+		errors.Is(err, lexer.ErrUnterminated) || errors.Is(err, lexer.ErrUnterminatedSubst)
+}
+
+// Interrupt is called on SIGINT while the shell itself is running (e.g. a
+// loop of builtins); running loops and lists stop.
+func (s *Shell) Interrupt()      { s.interrupted.Store(true) }
+func (s *Shell) ClearInterrupt() { s.interrupted.Store(false) }
+
+// base returns the streams commands inherit: os.Std* unless a compound
+// command or function call redirected them.
+func (s *Shell) base() stdio {
+	b := s.io
+	if b.in == nil {
+		b.in = os.Stdin
+	}
+	if b.out == nil {
+		b.out = os.Stdout
+	}
+	if b.err == nil {
+		b.err = os.Stderr
+	}
+	return b
 }
 
 func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
@@ -125,26 +171,46 @@ func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
 		s.LastStatus = s.launchBackground(ao, text)
 		return
 	}
-	s.LastStatus = s.runPipeline(ao.Pipes[0], text)
+	s.LastStatus = s.runNth(ao, 0, text, src)
 	for i, op := range ao.Ops {
-		if s.Exited {
+		if s.stopping() {
 			return
 		}
 		if (op == lexer.And) == (s.LastStatus == 0) {
-			s.LastStatus = s.runPipeline(ao.Pipes[i+1], text)
+			s.LastStatus = s.runNth(ao, i+1, text, src)
 		}
 	}
 }
 
+// runNth runs the i'th pipeline of an and-or chain, applying any "!".
+func (s *Shell) runNth(ao parser.AndOr, i int, text string, src []rune) int {
+	st := s.runPipeline(ao.Pipes[i], text, src)
+	if i < len(ao.Bang) && ao.Bang[i] {
+		if st == 0 {
+			return 1
+		}
+		return 0
+	}
+	return st
+}
+
 // runPipeline runs p in the foreground and returns its status.
-func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
-	// A lone builtin runs in-process so cd/export/exit affect the shell.
+func (s *Shell) runPipeline(p parser.Pipeline, text string, src []rune) int {
+	// A lone compound command, function or builtin runs in-process so it
+	// can change the shell (cd, variables, ...).
 	if len(p) == 1 {
-		s.substStatus = 0
-		args, assigns := s.expandCommand(p[0])
+		c := p[0]
+		if c.Compound != nil {
+			return s.runCompound(c, src)
+		}
+		s.substStatus, s.expandFailed = 0, false
+		args, assigns := s.expandCommand(c)
+		if s.expandFailed {
+			return 1
+		}
 		if len(args) == 0 {
-			std := stdio{os.Stdin, os.Stdout, os.Stderr}
-			files, err := s.applyRedirs(p[0].Redirs, &std)
+			std := s.base()
+			files, err := s.applyRedirs(c.Redirs, &std)
 			closeAll(files)
 			if err != nil {
 				return 1
@@ -155,9 +221,12 @@ func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
 			}
 			return s.substStatus // x=$(false) fails, like bash
 		}
+		if fn, ok := s.funcs[args[0]]; ok {
+			return s.callFunc(fn, args, c.Redirs)
+		}
 		if b, ok := builtins[args[0]]; ok {
-			std := stdio{os.Stdin, os.Stdout, os.Stderr}
-			files, err := s.applyRedirs(p[0].Redirs, &std)
+			std := s.base()
+			files, err := s.applyRedirs(c.Redirs, &std)
 			defer closeAll(files)
 			if err != nil {
 				return 1
@@ -176,7 +245,9 @@ func (s *Shell) expandAliases(toks []lexer.Token) []lexer.Token {
 	out := make([]lexer.Token, 0, len(toks))
 	cmdStart := true
 	for _, t := range toks {
-		if t.Kind == lexer.WordToken && cmdStart {
+		word, _ := t.Word.Literal()
+		keyword := t.Kind == lexer.WordToken && cmdStart && parser.IsReserved(word)
+		if t.Kind == lexer.WordToken && cmdStart && !keyword {
 			out = append(out, s.aliasTokens(t, map[string]bool{})...)
 		} else {
 			out = append(out, t)
@@ -185,7 +256,8 @@ func (s *Shell) expandAliases(toks []lexer.Token) []lexer.Token {
 		case lexer.Pipe, lexer.And, lexer.Or, lexer.Semi, lexer.Amp:
 			cmdStart = true
 		case lexer.WordToken:
-			cmdStart = false
+			// After if/then/do/{/! another command starts.
+			cmdStart = keyword && word != "fi" && word != "done" && word != "}" && word != "for" && word != "function"
 		}
 	}
 	return out
@@ -211,23 +283,26 @@ func (s *Shell) aliasTokens(t lexer.Token, seen map[string]bool) []lexer.Token {
 	return toks
 }
 
-// RunScript runs commands from r line by line. A trailing backslash joins
-// a line with the next one.
+// RunScript runs commands from r. Lines are joined while a construct is
+// still open (if ... fi, a trailing backslash, an open quote, ...).
 func (s *Shell) RunScript(r io.Reader) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	var pending string
-	for sc.Scan() && !s.Exited {
-		line := pending + sc.Text()
-		if n := len(line) - len(strings.TrimRight(line, `\`)); n%2 == 1 {
-			pending = line[:len(line)-1]
+	for sc.Scan() && !s.Exited && s.flow == flowNone {
+		line := sc.Text()
+		if pending != "" {
+			line = pending + "\n" + line
+		}
+		if s.Incomplete(line) {
+			pending = line
 			continue
 		}
 		pending = ""
 		s.RunLine(line)
 	}
-	if pending != "" && !s.Exited {
-		s.RunLine(pending)
+	if pending != "" && !s.Exited && s.flow == flowNone {
+		s.RunLine(pending) // reports the syntax error
 	}
 }
 

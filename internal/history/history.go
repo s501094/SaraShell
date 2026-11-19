@@ -5,6 +5,7 @@ package history
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -32,6 +33,9 @@ func Load(path string, max int) *History {
 		return h
 	}
 	raw := strings.Split(string(data), "\n")
+	for i, l := range raw {
+		raw[i] = decode(l)
+	}
 	// Keep the most recent occurrence of each line.
 	seen := make(map[string]bool, len(raw))
 	var rev []string
@@ -46,14 +50,18 @@ func Load(path string, max int) *History {
 		h.Lines[len(rev)-1-i] = l
 	}
 	if len(raw) > 2*max { // compact a file that has grown far past max
-		os.WriteFile(path, []byte(strings.Join(h.Lines, "\n")+"\n"), 0o600)
+		enc := make([]string, len(h.Lines))
+		for i, l := range h.Lines {
+			enc[i] = encode(l)
+		}
+		os.WriteFile(path, []byte(strings.Join(enc, "\n")+"\n"), 0o600)
 	}
 	return h
 }
 
 // Add records a line, moving an earlier duplicate to the end.
 func (h *History) Add(line string) {
-	if strings.TrimSpace(line) == "" || strings.Contains(line, "\n") {
+	if strings.TrimSpace(line) == "" {
 		return
 	}
 	for i := len(h.Lines) - 1; i >= 0; i-- {
@@ -71,9 +79,30 @@ func (h *History) Add(line string) {
 	}
 	os.MkdirAll(filepath.Dir(h.path), 0o700)
 	if f, err := os.OpenFile(h.path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600); err == nil {
-		f.WriteString(line + "\n")
+		f.WriteString(encode(line) + "\n")
 		f.Close()
 	}
+}
+
+// Multi-line entries (if ... fi typed over several lines, pastes) are
+// stored on one line as multiPrefix + a Go-quoted string. A plain command
+// can't start with this (it would be a comment), so old files still load.
+const multiPrefix = "#sara-ml:"
+
+func encode(line string) string {
+	if !strings.ContainsAny(line, "\n\r") {
+		return line
+	}
+	return multiPrefix + strconv.Quote(line)
+}
+
+func decode(l string) string {
+	if q, ok := strings.CutPrefix(l, multiPrefix); ok {
+		if s, err := strconv.Unquote(q); err == nil {
+			return s
+		}
+	}
+	return l
 }
 
 // Suggest returns the newest entry that starts with prefix and is longer
