@@ -9,9 +9,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"unicode/utf8"
 
+	"github.com/mattn/go-runewidth"
+	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
 	"github.com/s501094/sara/internal/history"
@@ -33,6 +37,10 @@ type Editor struct {
 	out *bufio.Writer
 	fd  int
 
+	// Self-pipe that becomes readable when the terminal is resized, so a
+	// blocked read can wake up and redraw. -1 if unavailable.
+	winchR int
+
 	// per-ReadLine state
 	prompt    string
 	promptW   int
@@ -44,11 +52,64 @@ type Editor struct {
 }
 
 func New() *Editor {
-	return &Editor{
-		in:  bufio.NewReader(os.Stdin),
-		out: bufio.NewWriter(os.Stdout),
-		fd:  int(os.Stdin.Fd()),
+	e := &Editor{
+		in:     bufio.NewReader(os.Stdin),
+		out:    bufio.NewWriter(os.Stdout),
+		fd:     int(os.Stdin.Fd()),
+		winchR: -1,
 	}
+	var p [2]int
+	if unix.Pipe2(p[:], unix.O_NONBLOCK|unix.O_CLOEXEC) == nil {
+		e.winchR = p[0]
+		sigs := make(chan os.Signal, 1)
+		signal.Notify(sigs, syscall.SIGWINCH)
+		go func() {
+			for range sigs {
+				unix.Write(p[1], []byte{0}) // non-blocking: a full pipe is fine
+			}
+		}()
+	}
+	return e
+}
+
+// readRune reads one key, redrawing the line whenever the terminal is
+// resized while waiting.
+func (e *Editor) readRune() (rune, int, error) {
+	for e.winchR >= 0 && e.in.Buffered() == 0 {
+		fds := []unix.PollFd{
+			{Fd: int32(e.fd), Events: unix.POLLIN},
+			{Fd: int32(e.winchR), Events: unix.POLLIN},
+		}
+		if _, err := unix.Poll(fds, -1); err != nil {
+			if err == unix.EINTR {
+				continue
+			}
+			break
+		}
+		if fds[1].Revents&unix.POLLIN != 0 {
+			var buf [64]byte
+			for {
+				if n, _ := unix.Read(e.winchR, buf[:]); n <= 0 {
+					break
+				}
+			}
+			e.resized()
+		}
+		if fds[0].Revents != 0 {
+			break
+		}
+	}
+	return e.in.ReadRune()
+}
+
+// resized redraws after a terminal resize. Terminals reflow wrapped lines,
+// so the cursor's row within the input is recomputed for the new width.
+func (e *Editor) resized() {
+	if e.prompt == "" && len(e.buf) == 0 {
+		return
+	}
+	e.cursorRow = (e.promptW + bufWidth(e.buf[:e.pos])) / e.width()
+	e.refresh()
 }
 
 func (e *Editor) histLines() []string {
@@ -66,6 +127,10 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		return "", err
 	}
 	defer term.Restore(e.fd, old)
+	// Bracketed paste: the terminal marks pasted text, so a pasted newline
+	// is inserted instead of running the line.
+	e.write("\x1b[?2004h")
+	defer e.write("\x1b[?2004l")
 
 	e.prompt, e.promptW = prompt, visibleWidth(prompt)
 	e.buf, e.pos, e.cursorRow = e.buf[:0], 0, 0
@@ -80,7 +145,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 
 	e.refresh()
 	for {
-		r, _, err := e.in.ReadRune()
+		r, _, err := e.readRune()
 		if err != nil {
 			return "", err
 		}
@@ -152,6 +217,8 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				e.pos = e.wordLeft()
 			case "1;5C", "1;3C", "alt-f": // Ctrl/Alt+Right
 				e.pos = e.wordRight()
+			case "200~":
+				e.insert(e.readPaste())
 			case "alt-d":
 				e.buf = append(e.buf[:e.pos], e.buf[e.wordRight():]...)
 			case "alt-\x7f":
@@ -159,10 +226,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			}
 		default:
 			if r >= 32 {
-				e.buf = append(e.buf, 0)
-				copy(e.buf[e.pos+1:], e.buf[e.pos:])
-				e.buf[e.pos] = r
-				e.pos++
+				e.insert([]rune{r})
 			}
 		}
 		// Editing a recalled line starts a fresh prefix search on next Up.
@@ -176,7 +240,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 // readEscape reads the rest of an ESC sequence and returns the part after
 // "[" / "O" (e.g. "A", "3~", "1;5C"), or "alt-x" for ESC followed by x.
 func (e *Editor) readEscape() string {
-	b, _, err := e.in.ReadRune()
+	b, _, err := e.readRune()
 	if err != nil {
 		return ""
 	}
@@ -185,7 +249,7 @@ func (e *Editor) readEscape() string {
 	}
 	var seq strings.Builder
 	for {
-		c, _, err := e.in.ReadRune()
+		c, _, err := e.readRune()
 		if err != nil {
 			return ""
 		}
@@ -194,6 +258,40 @@ func (e *Editor) readEscape() string {
 			return seq.String()
 		}
 	}
+}
+
+func (e *Editor) insert(rs []rune) {
+	e.buf = append(e.buf[:e.pos], append(rs, e.buf[e.pos:]...)...)
+	e.pos += len(rs)
+}
+
+// readPaste reads bracketed-paste text up to ESC[201~. Line endings become
+// \n, other control characters are dropped, and trailing newlines are
+// removed so pasting a copied line doesn't leave an empty line behind.
+func (e *Editor) readPaste() []rune {
+	const end = "\x1b[201~"
+	var out []rune
+	for {
+		r, _, err := e.readRune()
+		if err != nil {
+			break
+		}
+		out = append(out, r)
+		if n := len(out); n >= len(end) && string(out[n-len(end):]) == end {
+			out = out[:n-len(end)]
+			break
+		}
+	}
+	text := strings.ReplaceAll(string(out), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = strings.TrimRight(text, "\n")
+	clean := make([]rune, 0, len(text))
+	for _, r := range text {
+		if r >= 32 && r != 127 || r == '\n' || r == '\t' {
+			clean = append(clean, r)
+		}
+	}
+	return clean
 }
 
 func (e *Editor) move(d int) {
@@ -293,7 +391,7 @@ func (e *Editor) reverseSearch() bool {
 		e.promptW = visibleWidth(e.prompt)
 		e.refresh()
 
-		r, _, err := e.in.ReadRune()
+		r, _, err := e.readRune()
 		if err != nil {
 			return false
 		}
@@ -356,7 +454,7 @@ func (e *Editor) listCandidates(cands []string) {
 	w := e.width()
 	colW := 0
 	for _, c := range cands {
-		colW = max(colW, utf8.RuneCountInString(c)+2)
+		colW = max(colW, runewidth.StringWidth(c)+2)
 	}
 	cols := max(1, w/colW)
 	rows := (len(cands) + cols - 1) / cols
@@ -372,7 +470,7 @@ func (e *Editor) listCandidates(cands []string) {
 			if i >= len(cands) {
 				break
 			}
-			e.write(cands[i] + strings.Repeat(" ", colW-utf8.RuneCountInString(cands[i])))
+			e.write(cands[i] + strings.Repeat(" ", colW-runewidth.StringWidth(cands[i])))
 		}
 		e.write("\r\n")
 	}
@@ -387,18 +485,19 @@ func (e *Editor) refresh() {
 	}
 	e.out.WriteString("\r\x1b[J")
 	e.out.WriteString(e.prompt)
+	text := string(e.buf)
 	if e.Highlight != nil {
-		e.out.WriteString(e.Highlight(string(e.buf)))
-	} else {
-		e.out.WriteString(string(e.buf))
+		text = e.Highlight(text)
 	}
+	// Pasted newlines and tabs are shown as one column each.
+	e.out.WriteString(displayReplacer.Replace(text))
 
-	total := e.promptW + len(e.buf)
+	total := e.promptW + bufWidth(e.buf)
 	if total > 0 && total%w == 0 {
 		e.out.WriteString("\r\n") // force the pending wrap so the math holds
 	}
 	endRow := total / w
-	cur := e.promptW + e.pos
+	cur := e.promptW + bufWidth(e.buf[:e.pos])
 	curRow, curCol := cur/w, cur%w
 	if up := endRow - curRow; up > 0 {
 		fmt.Fprintf(e.out, "\x1b[%dA", up)
@@ -423,7 +522,27 @@ func (e *Editor) width() int {
 	return 80
 }
 
-// visibleWidth counts runes, skipping ANSI escape sequences.
+var displayReplacer = strings.NewReplacer("\n", "↵", "\t", " ")
+
+// runeCols is how many terminal columns r takes when displayed: 2 for wide
+// (CJK, most emoji), 0 for combining marks, 1 for the ↵ / space that
+// newline and tab are drawn as.
+func runeCols(r rune) int {
+	if r == '\n' || r == '\t' {
+		return 1
+	}
+	return runewidth.RuneWidth(r)
+}
+
+func bufWidth(rs []rune) int {
+	n := 0
+	for _, r := range rs {
+		n += runeCols(r)
+	}
+	return n
+}
+
+// visibleWidth counts display columns, skipping ANSI escape sequences.
 func visibleWidth(s string) int {
 	n, inEsc := 0, false
 	for _, r := range s {
@@ -435,7 +554,7 @@ func visibleWidth(s string) int {
 		case r == 0x1b:
 			inEsc = true
 		default:
-			n++
+			n += runeCols(r)
 		}
 	}
 	return n
