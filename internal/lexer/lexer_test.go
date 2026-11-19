@@ -103,3 +103,25 @@ func TestLexUnterminated(t *testing.T) {
 		}
 	}
 }
+
+func TestLexCmdSubst(t *testing.T) {
+	toks, err := Lex(`echo a$(ls "x)" | wc -l)b "q$(pwd)" ` + "`date`")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := toks[1].Word
+	if len(w) != 3 || w[1].Kind != Cmd || w[1].Text != `ls "x)" | wc -l` {
+		t.Fatalf("got %#v", w)
+	}
+	if q := toks[2].Word; q[len(q)-1].Kind != Cmd || !q[len(q)-1].Quoted {
+		t.Fatalf("quoted: %#v", q)
+	}
+	if b := toks[3].Word; b[0].Kind != Cmd || b[0].Text != "date" {
+		t.Fatalf("backtick: %#v", b)
+	}
+	// String() round-trips.
+	again, err := Lex(toks[1].Word.String())
+	if err != nil || again[0].Word[1].Text != w[1].Text {
+		t.Fatalf("round trip: %v %#v", err, again)
+	}
+}

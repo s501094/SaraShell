@@ -430,3 +430,39 @@ func TestStatefulBuiltinsInPipelineDontTouchShell(t *testing.T) {
 		t.Fatalf("got %q", out)
 	}
 }
+
+func TestCommandSubstitution(t *testing.T) {
+	inTempDir(t)
+	s := New()
+	tests := []struct{ in, want string }{
+		{`echo $(echo hi)`, "hi\n"},
+		{`echo "[$(printf 'a\n\n')]"`, "[a]\n"},             // trailing newlines trimmed
+		{`printf '<%s>' $(echo a b   c); echo`, "<a><b><c>\n"}, // unquoted splits
+		{`printf '<%s>' "$(echo a b)"; echo`, "<a b>\n"},      // quoted doesn't
+		{`printf '<%s>' x$(echo 'a b')y; echo`, "<xa><by>\n"},
+		{`printf '<%s>' x$(echo ' a ')y; echo`, "<x><a><y>\n"},
+		{`printf '<%s>' $(true) z; echo`, "<z>\n"}, // empty output vanishes
+		{"echo `echo back`ticks", "backticks\n"},
+		{`echo $(echo $(echo nested))`, "nested\n"},
+		{`echo "$(echo ")")"`, ")\n"},
+		{`V=sub; echo $(echo $V)`, "sub\n"}, // sees shell variables
+		{`echo $(echo '*')`, "*\n"},         // output is not globbed
+	}
+	for _, tt := range tests {
+		if out, errOut, _ := run(t, s, tt.in); out != tt.want {
+			t.Errorf("%s\n got  %q (stderr %q)\n want %q", tt.in, out, errOut, tt.want)
+		}
+	}
+	if _, _, st := run(t, s, `x=$(false)`); st != 1 {
+		t.Errorf("x=$(false) status %d, want 1", st)
+	}
+	if _, _, st := run(t, s, `cd $(echo /)`); st != 0 {
+		t.Errorf("cd $(...) status %d", st)
+	}
+	if wd, _ := os.Getwd(); wd != "/" {
+		t.Errorf("cd $(echo /) went to %s", wd)
+	}
+	if _, errOut, st := run(t, s, `echo $(echo`); st != 2 || !strings.Contains(errOut, "unterminated") {
+		t.Errorf("unterminated: status %d, %q", st, errOut)
+	}
+}

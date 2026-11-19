@@ -54,6 +54,11 @@ func TestHighlightRoles(t *testing.T) {
 		{`cat file.txt`, `ccc.UUUUUUUU`},
 		{`cat fil`, `ccc.UUU`}, // prefix of a file, at end of line
 		{`cat fil x`, `ccc.ppp.p`},
+		{`echo $(ls -l) $1`, `cccc.$$$$$$$$.$$`},
+		{"echo `date`", "cccc.$$$$$$"},
+		{`echo "a$(pwd)"`, `cccc.qq$$$$$$q`},
+		{`$(which ls) x`, `$$$$$$$$$$$.p`}, // dynamic command: never an error
+		{`echo $(unterminated`, `cccc.$$$$$$$$$$$$$$`},
 	}
 	for _, tt := range tests {
 		if got := roleString(s.highlightRoles(tt.in)); got != tt.want {
@@ -65,7 +70,7 @@ func TestHighlightRoles(t *testing.T) {
 func TestHighlightKeepsText(t *testing.T) {
 	s := New()
 	s.Theme = theme.FromVars(nil, false)
-	for _, in := range []string{`ls -la | grep "x $Y" > out &`, `echo héllo`, `'open`, ``} {
+	for _, in := range []string{`ls -la | grep "x $Y" > out &`, `echo héllo`, `'open`, ``, `echo $(ls "x" | wc) ` + "`a`"} {
 		out := s.Highlight(in)
 		if stripANSI(out) != in {
 			t.Errorf("Highlight changed visible text: %q -> %q", in, stripANSI(out))

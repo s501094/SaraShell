@@ -199,6 +199,11 @@ func (s *Shell) highlightWord(r []rune, start int, roles []role, cmdPos, redirTa
 					markRange(roles, i, i+2, rEscape)
 					lit.WriteRune(r[i+1])
 					i += 2
+				case substLen(r, i) > 0:
+					n := substLen(r, i)
+					markRange(roles, i, i+n, rOperator)
+					dynamic = true
+					i += n
 				case r[i] == '$' && varLen(r, i) > 0:
 					n := varLen(r, i)
 					markRange(roles, i, i+n, rOperator)
@@ -223,6 +228,11 @@ func (s *Shell) highlightWord(r []rune, start int, roles []role, cmdPos, redirTa
 				roles[i] = rEscape
 				i++
 			}
+		case substLen(r, i) > 0:
+			n := substLen(r, i)
+			markRange(roles, i, i+n, rOperator)
+			dynamic = true
+			i += n
 		case c == '$' && varLen(r, i) > 0:
 			n := varLen(r, i)
 			markRange(roles, i, i+n, rOperator)
@@ -280,6 +290,38 @@ func markRange(roles []role, from, to int, ro role) {
 	for k := from; k < to && k < len(roles); k++ {
 		roles[k] = ro
 	}
+}
+
+// substLen returns the length of a $(...) or `...` substitution at r[i],
+// running to the end of the line while it is still being typed, or 0.
+func substLen(r []rune, i int) int {
+	switch {
+	case r[i] == '`':
+		for k := i + 1; k < len(r); k++ {
+			if r[k] == '\\' {
+				k++
+			} else if r[k] == '`' {
+				return k - i + 1
+			}
+		}
+		return len(r) - i
+	case r[i] == '$' && i+1 < len(r) && r[i+1] == '(':
+		depth := 0
+		for k := i + 1; k < len(r); k++ {
+			switch r[k] {
+			case '\\':
+				k++
+			case '(':
+				depth++
+			case ')':
+				if depth--; depth == 0 {
+					return k - i + 1
+				}
+			}
+		}
+		return len(r) - i
+	}
+	return 0
 }
 
 // varLen returns the length of the variable reference at r[i] == '$', or 0.

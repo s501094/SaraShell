@@ -1,12 +1,15 @@
 package shell
 
 import (
+	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/s501094/sara/internal/lexer"
 	"github.com/s501094/sara/internal/parser"
@@ -78,29 +81,73 @@ func (s *Shell) expandWord(w lexer.Word) []string {
 		}
 		return out
 	}
-	var str, pat strings.Builder
-	keep, glob := false, false
+	var (
+		str, pat    strings.Builder
+		keep, glob  bool
+		fields      []string // finished fields when $(...) output splits
+		split       bool     // an unquoted $(...) was split into fields
+		breakBefore bool     // next text starts a new field
+	)
+	// add appends text to the current field; pattern is its glob form.
+	add := func(text, pattern string) {
+		if text == "" {
+			return
+		}
+		if breakBefore {
+			if str.Len() > 0 || keep {
+				fields = append(fields, str.String())
+			}
+			str.Reset()
+			breakBefore = false
+		}
+		str.WriteString(text)
+		pat.WriteString(pattern)
+		keep = true
+	}
 	for _, p := range w {
 		switch p.Kind {
 		case lexer.Lit:
-			str.WriteString(p.Text)
-			keep = true
 			if p.Quoted {
-				pat.WriteString(escapeGlob(p.Text))
+				keep = true
+				add(p.Text, escapeGlob(p.Text))
 			} else {
-				pat.WriteString(p.Text)
+				add(p.Text, p.Text)
 				glob = glob || strings.ContainsAny(p.Text, "*?[")
 			}
 		case lexer.Tilde:
-			str.WriteString(s.home)
-			pat.WriteString(escapeGlob(s.home))
-			keep = true
+			add(s.home, escapeGlob(s.home))
 		case lexer.Var:
 			v := s.lookupVar(p.Text)
-			str.WriteString(v)
-			pat.WriteString(escapeGlob(v))
-			keep = keep || p.Quoted || v != ""
+			keep = keep || p.Quoted
+			add(v, escapeGlob(v))
+		case lexer.Cmd:
+			out := s.cmdSubst(p.Text)
+			if p.Quoted {
+				keep = true
+				add(out, escapeGlob(out))
+				continue
+			}
+			// Unquoted output splits on whitespace into separate arguments.
+			split = true
+			fs := strings.Fields(out)
+			if len(fs) == 0 {
+				breakBefore = breakBefore || out != ""
+				continue
+			}
+			breakBefore = breakBefore || startsWithSpace(out)
+			add(fs[0], "")
+			for _, f := range fs[1:] {
+				breakBefore = true
+				add(f, "")
+			}
+			breakBefore = endsWithSpace(out)
 		}
+	}
+	if split { // no globbing of command output
+		if str.Len() > 0 || keep {
+			fields = append(fields, str.String())
+		}
+		return fields
 	}
 	if glob {
 		if m := globPattern(pat.String()); len(m) > 0 {
@@ -112,6 +159,38 @@ func (s *Shell) expandWord(w lexer.Word) []string {
 		return nil
 	}
 	return []string{str.String()}
+}
+
+func startsWithSpace(s string) bool { return s != "" && strings.ContainsRune(" \t\n", rune(s[0])) }
+func endsWithSpace(s string) bool   { return s != "" && strings.ContainsRune(" \t\n", rune(s[len(s)-1])) }
+
+// cmdSubst runs script in a subshell and returns its output with trailing
+// newlines removed. Its exit status is kept in substStatus.
+func (s *Shell) cmdSubst(script string) string {
+	argv, err := s.subshellArgv(script)
+	if err != nil {
+		s.errorf("command substitution: %v", err)
+		s.substStatus = 1
+		return ""
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin, cmd.Stderr = os.Stdin, os.Stderr
+	out, err := cmd.Output()
+	s.substStatus = 0
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			s.substStatus = ee.ExitCode()
+			if s.substStatus < 0 { // killed by a signal
+				s.substStatus = 128 + int(ee.Sys().(syscall.WaitStatus).Signal())
+			}
+		} else {
+			s.errorf("command substitution: %v", err)
+			s.substStatus = 1
+		}
+	}
+	// Arguments can't hold NUL bytes; drop them like bash does.
+	return strings.TrimRight(strings.ReplaceAll(string(out), "\x00", ""), "\n")
 }
 
 // soleAtVar reports whether w is just $@ (ignoring empty literals, which
@@ -142,6 +221,8 @@ func (s *Shell) expandString(w lexer.Word) string {
 			b.WriteString(s.home)
 		case lexer.Var:
 			b.WriteString(s.lookupVar(p.Text))
+		case lexer.Cmd:
+			b.WriteString(s.cmdSubst(p.Text))
 		}
 	}
 	return b.String()

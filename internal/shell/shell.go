@@ -29,10 +29,11 @@ const (
 )
 
 type Shell struct {
-	LastStatus int
-	Exited     bool // set by the exit builtin
-	ExitCode   int
-	History    *history.History
+	LastStatus  int
+	substStatus int  // exit status of the last $(...)
+	Exited      bool // set by the exit builtin
+	ExitCode    int
+	History     *history.History
 
 	// job control (interactive sessions only)
 	jobControl bool
@@ -137,6 +138,7 @@ func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
 func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
 	// A lone builtin runs in-process so cd/export/exit affect the shell.
 	if len(p) == 1 {
+		s.substStatus = 0
 		args, assigns := s.expandCommand(p[0])
 		if len(args) == 0 {
 			std := stdio{os.Stdin, os.Stdout, os.Stderr}
@@ -149,7 +151,7 @@ func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
 				k, v, _ := strings.Cut(a, "=")
 				s.setVar(k, v)
 			}
-			return 0
+			return s.substStatus // x=$(false) fails, like bash
 		}
 		if b, ok := builtins[args[0]]; ok {
 			std := stdio{os.Stdin, os.Stdout, os.Stderr}

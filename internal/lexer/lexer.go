@@ -44,6 +44,7 @@ const (
 	Lit   PartKind = iota // literal text
 	Var                   // $NAME, ${NAME}, $?, $!, $$, $#, $@, $*, $0-$9
 	Tilde                 // leading ~
+	Cmd                   // $(...) or `...`; Text is the inner script
 )
 
 type Part struct {
@@ -70,6 +71,12 @@ func (w Word) String() string {
 		switch p.Kind {
 		case Tilde:
 			b.WriteByte('~')
+		case Cmd:
+			if p.Quoted {
+				b.WriteString(`"$(` + p.Text + `)"`)
+			} else {
+				b.WriteString("$(" + p.Text + ")")
+			}
 		case Var:
 			if p.Quoted {
 				b.WriteString(`"${` + p.Text + `}"`)
@@ -98,7 +105,10 @@ type Token struct {
 	Pos, End int  // rune offsets into the source line
 }
 
-var ErrUnterminated = errors.New("unterminated quote")
+var (
+	ErrUnterminated      = errors.New("unterminated quote")
+	ErrUnterminatedSubst = errors.New("unterminated command substitution")
+)
 
 // Lex splits line into tokens. No expansion happens here.
 func Lex(line string) ([]Token, error) {
@@ -207,6 +217,20 @@ func Lex(line string) ([]Token, error) {
 				case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]):
 					i++
 					lit(string(r[i]), true)
+				case r[i] == '$' && i+1 < len(r) && r[i+1] == '(':
+					end := matchParen(r, i+1)
+					if end < 0 {
+						return nil, ErrUnterminatedSubst
+					}
+					word = append(word, Part{Kind: Cmd, Text: string(r[i+2 : end]), Quoted: true})
+					i = end
+				case r[i] == '`':
+					text, end := backtick(r, i)
+					if end < 0 {
+						return nil, ErrUnterminatedSubst
+					}
+					word = append(word, Part{Kind: Cmd, Text: text, Quoted: true})
+					i = end
 				case r[i] == '$':
 					if p, next, ok := varRef(r, i); ok {
 						p.Quoted = true
@@ -230,6 +254,20 @@ func Lex(line string) ([]Token, error) {
 				}
 				lit(string(r[i]), true)
 			}
+		case c == '$' && i+1 < len(r) && r[i+1] == '(':
+			end := matchParen(r, i+1)
+			if end < 0 {
+				return nil, ErrUnterminatedSubst
+			}
+			word = append(word, Part{Kind: Cmd, Text: string(r[i+2 : end])})
+			i = end
+		case c == '`':
+			text, end := backtick(r, i)
+			if end < 0 {
+				return nil, ErrUnterminatedSubst
+			}
+			word = append(word, Part{Kind: Cmd, Text: text})
+			i = end
 		case c == '$':
 			if p, next, ok := varRef(r, i); ok {
 				word = append(word, p)
@@ -270,6 +308,56 @@ func varRef(r []rune, i int) (Part, int, bool) {
 		return Part{Kind: Var, Text: string(r[j:k])}, k, true
 	}
 	return Part{}, 0, false
+}
+
+// matchParen returns the index of the ')' closing the '(' at r[open],
+// skipping quoted text and nested parentheses, or -1.
+func matchParen(r []rune, open int) int {
+	depth := 0
+	for i := open; i < len(r); i++ {
+		switch r[i] {
+		case '\\':
+			i++
+		case '\'':
+			if i = indexRune(r, i+1, '\''); i < 0 {
+				return -1
+			}
+		case '"':
+			for i++; i < len(r) && r[i] != '"'; i++ {
+				if r[i] == '\\' {
+					i++
+				}
+			}
+			if i >= len(r) {
+				return -1
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth--; depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// backtick parses `...` starting at r[open] and returns the inner script
+// (with \` \$ \\ unescaped) and the index of the closing backtick, or -1.
+func backtick(r []rune, open int) (string, int) {
+	var b strings.Builder
+	for i := open + 1; i < len(r); i++ {
+		switch {
+		case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("`$\\", r[i+1]):
+			i++
+			b.WriteRune(r[i])
+		case r[i] == '`':
+			return b.String(), i
+		default:
+			b.WriteRune(r[i])
+		}
+	}
+	return "", -1
 }
 
 func indexRune(r []rune, from int, c rune) int {
