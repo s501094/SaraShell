@@ -169,11 +169,12 @@ func TestComplete(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "sample.txt"), nil, 0o644)
 	os.WriteFile(filepath.Join(dir, ".hidden"), nil, 0o644)
 	s := New()
+	s.fish = nil // don't depend on the host's fish install
 
 	check := func(before string, wantStart int, want ...string) {
 		t.Helper()
 		start, got := s.Complete(before)
-		if start != wantStart || strings.Join(got, ",") != strings.Join(want, ",") {
+		if start != wantStart || strings.Join(texts(got), ",") != strings.Join(want, ",") {
 			t.Errorf("Complete(%q) = %d %v, want %d %v", before, start, got, wantStart, want)
 		}
 	}
@@ -182,14 +183,22 @@ func TestComplete(t *testing.T) {
 	check("cat .h", 4, ".hidden")
 	check("cd My", 3, `My\ Folder/`)
 	check("git chec", 4, "checkout")
-	if start, got := s.Complete("ls | gre"); start != 5 || len(got) == 0 || got[0] != "grep" {
+	if start, got := s.Complete("ls | gre"); start != 5 || len(got) == 0 || got[0].Text != "grep" {
 		t.Errorf("Complete after pipe = %d %v", start, got)
 	}
 
 	_, cmds := s.Complete("ech")
-	if len(cmds) == 0 || cmds[0] != "echo" {
+	if len(cmds) == 0 || cmds[0].Text != "echo" {
 		t.Errorf("command completion for ech = %v", cmds)
 	}
+}
+
+func texts(cs []Completion) []string {
+	out := make([]string, len(cs))
+	for i, c := range cs {
+		out[i] = c.Text
+	}
+	return out
 }
 
 // ---- Stage 2 ----

@@ -73,7 +73,14 @@ func interactive(sh *shell.Shell) {
 	}
 
 	ed := line.New()
-	ed.Complete = sh.Complete
+	ed.Complete = func(before string) (int, []line.Candidate) {
+		start, cs := sh.Complete(before)
+		out := make([]line.Candidate, len(cs))
+		for i, c := range cs {
+			out[i] = line.Candidate{Text: c.Text, Desc: c.Desc}
+		}
+		return start, out
+	}
 	ed.History = hist
 	ed.Highlight = sh.Highlight
 	ed.Suggest = hist.Suggest

@@ -139,3 +139,85 @@ func TestNoSuggestionMidLine(t *testing.T) {
 		t.Fatalf("buf %q pos %d", string(e.buf), e.pos)
 	}
 }
+
+func menuEditor() (*Editor, *bytes.Buffer) {
+	e, out := testEditor("")
+	e.prompt, e.promptW = "$ ", 2
+	e.Complete = func(string) (int, []Candidate) {
+		return 4, []Candidate{{"--all", "show all"}, {"--almost", "almost all"}, {"--block", ""}}
+	}
+	e.buf, e.pos = []rune("cmd --"), 6
+	return e, out
+}
+
+func TestMenuOpensAndCycles(t *testing.T) {
+	e, out := menuEditor()
+	e.complete() // common prefix "--" == word: no progress, menu opens
+	if e.menu == nil {
+		t.Fatal("menu not opened")
+	}
+	e.refresh()
+	if s := out.String(); !strings.Contains(s, "--almost") || !strings.Contains(s, "almost all") {
+		t.Fatalf("menu not drawn: %q", s)
+	}
+	e.menuKey('\t', "")
+	if string(e.buf) != "cmd --all" {
+		t.Fatalf("first Tab: %q", string(e.buf))
+	}
+	e.menuKey('\t', "")
+	e.menuKey('\t', "")
+	if string(e.buf) != "cmd --block" {
+		t.Fatalf("third Tab: %q", string(e.buf))
+	}
+	e.menuKey(27, "Z") // Shift+Tab back
+	if string(e.buf) != "cmd --almost" {
+		t.Fatalf("Shift+Tab: %q", string(e.buf))
+	}
+	if !e.menuKey('\r', "") || string(e.buf) != "cmd --almost " || e.menu != nil {
+		t.Fatalf("Enter should accept without running: %q", string(e.buf))
+	}
+}
+
+func TestMenuEscRestores(t *testing.T) {
+	e, _ := menuEditor()
+	e.complete()
+	e.menuKey(27, "B")
+	e.menuKey(27, "esc")
+	if string(e.buf) != "cmd --" || e.menu != nil {
+		t.Fatalf("Esc: %q", string(e.buf))
+	}
+}
+
+func TestMenuOtherKeyCloses(t *testing.T) {
+	e, _ := menuEditor()
+	e.complete()
+	e.menuKey('\t', "")
+	if e.menuKey('x', "") || e.menu != nil || string(e.buf) != "cmd --all" {
+		t.Fatalf("typing should close the menu and keep the choice: %q", string(e.buf))
+	}
+	// Enter with nothing selected runs the line.
+	e.buf, e.pos = []rune("cmd --"), 6
+	e.complete()
+	if e.menuKey('\r', "") {
+		t.Fatal("Enter with no selection should fall through")
+	}
+}
+
+func TestMenuLinesFitWidth(t *testing.T) {
+	e, _ := testEditor("")
+	var cands []Candidate
+	for i := 0; i < 50; i++ {
+		cands = append(cands, Candidate{Text: strings.Repeat("x", i%30) + "file", Desc: strings.Repeat("d", 200)})
+	}
+	e.buf, e.pos = []rune("ls "), 3
+	e.openMenu(3, cands)
+	lines := e.menuLines(40)
+	if len(lines) != menuRows+1 {
+		t.Fatalf("got %d lines", len(lines))
+	}
+	for _, l := range lines {
+		if w := visibleWidth(l); w >= 40 {
+			t.Fatalf("line too wide (%d): %q", w, l)
+		}
+	}
+}

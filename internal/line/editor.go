@@ -26,7 +26,7 @@ var ErrInterrupt = errors.New("interrupt")
 
 // Completer receives the text before the cursor and returns the rune index
 // where the word being completed starts, plus the candidates for it.
-type Completer func(before string) (start int, cands []string)
+type Completer func(before string) (start int, cands []Candidate)
 
 type Editor struct {
 	Complete  Completer
@@ -59,6 +59,7 @@ type Editor struct {
 	draft     string // what was typed before browsing; also the search prefix
 	suggest   []rune // suggested text after the end of buf, as last drawn
 	noSuggest bool   // hide the suggestion (final draw, searching)
+	menu      *menu  // open completion menu, or nil
 }
 
 func New() *Editor {
@@ -166,8 +167,8 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.prompt, e.promptW = prompt, visibleWidth(prompt)
 	e.buf, e.pos, e.cursorRow = e.buf[:0], 0, 0
 	e.histIdx, e.draft = len(e.histLines()), ""
-	e.suggest, e.noSuggest = nil, false
-	defer func() { e.noSuggest = false }()
+	e.suggest, e.noSuggest, e.menu = nil, false, nil
+	defer func() { e.noSuggest, e.menu = false, nil }()
 
 	accept := func() (string, error) {
 		e.pos = len(e.buf)
@@ -184,6 +185,14 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			return "", err
 		}
 		before, browsing := string(e.buf), e.histIdx
+		var seq string
+		if r == 27 {
+			seq = e.readEscape()
+		}
+		if e.menu != nil && e.menuKey(r, seq) {
+			e.refresh()
+			continue
+		}
 		switch r {
 		case '\r', '\n':
 			return accept()
@@ -233,7 +242,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 		case '\t':
 			e.complete()
 		case 27: // escape sequence
-			switch e.readEscape() {
+			switch seq {
 			case "A":
 				e.histMove(-1)
 			case "B":
@@ -258,6 +267,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 				}
 			case "200~":
 				e.insert(e.readPaste())
+			case "esc", "Z": // lone Esc, Shift+Tab: nothing to do
 			case "alt-d":
 				e.buf = append(e.buf[:e.pos], e.buf[e.wordRight():]...)
 			case "alt-\x7f":
@@ -279,6 +289,14 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 // readEscape reads the rest of an ESC sequence and returns the part after
 // "[" / "O" (e.g. "A", "3~", "1;5C"), or "alt-x" for ESC followed by x.
 func (e *Editor) readEscape() string {
+	// Terminals send a whole sequence at once; ESC with nothing after it
+	// is the Esc key.
+	if e.in.Buffered() == 0 && e.fd >= 0 {
+		fds := []unix.PollFd{{Fd: int32(e.fd), Events: unix.POLLIN}}
+		if n, _ := unix.Poll(fds, 30); n <= 0 {
+			return "esc"
+		}
+	}
 	b, _, err := e.readRune()
 	if err != nil {
 		return ""
@@ -365,7 +383,7 @@ func (e *Editor) acceptSuggestionWord() {
 // only shown with the cursor at the end of a non-empty line.
 func (e *Editor) updateSuggestion() {
 	e.suggest = nil
-	if e.Suggest == nil || e.noSuggest || len(e.buf) == 0 || e.pos != len(e.buf) {
+	if e.Suggest == nil || e.noSuggest || e.menu != nil || len(e.buf) == 0 || e.pos != len(e.buf) {
 		return
 	}
 	cur := string(e.buf)
@@ -513,49 +531,25 @@ func (e *Editor) complete() {
 	}
 	word := string(e.buf[start:e.pos])
 	var insert string
-	switch {
-	case len(cands) == 1:
-		insert = cands[0]
+	if len(cands) == 1 {
+		insert = cands[0].Text
 		if !strings.HasSuffix(insert, "/") {
 			insert += " "
 		}
-	default:
-		insert = commonPrefix(cands)
-		if insert == word { // no progress: show the options
-			e.listCandidates(cands)
+	} else {
+		texts := make([]string, len(cands))
+		for i, c := range cands {
+			texts[i] = c.Text
+		}
+		insert = commonPrefix(texts)
+		if utf8.RuneCountInString(insert) <= utf8.RuneCountInString(word) { // no progress: show the menu
+			e.openMenu(start, cands)
 			return
 		}
 	}
 	rest := append([]rune(insert), e.buf[e.pos:]...)
 	e.buf = append(e.buf[:start], rest...)
 	e.pos = start + utf8.RuneCountInString(insert)
-}
-
-func (e *Editor) listCandidates(cands []string) {
-	w := e.width()
-	colW := 0
-	for _, c := range cands {
-		colW = max(colW, runewidth.StringWidth(c)+2)
-	}
-	cols := max(1, w/colW)
-	rows := (len(cands) + cols - 1) / cols
-	// move cursor to the end of the input, then below it
-	end := e.pos
-	e.pos = len(e.buf)
-	e.refresh()
-	e.pos = end
-	e.write("\r\n")
-	for r := 0; r < rows; r++ {
-		for c := 0; c < cols; c++ {
-			i := c*rows + r
-			if i >= len(cands) {
-				break
-			}
-			e.write(cands[i] + strings.Repeat(" ", colW-runewidth.StringWidth(cands[i])))
-		}
-		e.write("\r\n")
-	}
-	e.cursorRow = 0
 }
 
 // refresh redraws prompt + buffer, handling lines that wrap the terminal.
@@ -584,6 +578,15 @@ func (e *Editor) refresh() {
 	total := e.promptW + bufWidth(e.buf) + bufWidth(e.suggest)
 	if total > 0 && total%w == 0 {
 		e.out.WriteString("\r\n") // force the pending wrap so the math holds
+	}
+	if e.menu != nil {
+		lines := e.menuLines(w)
+		for _, l := range lines {
+			e.out.WriteString("\r\n" + l)
+		}
+		if len(lines) > 0 {
+			fmt.Fprintf(e.out, "\x1b[%dA", len(lines)) // back to the input's last row
+		}
 	}
 	endRow := total / w
 	cur := e.promptW + bufWidth(e.buf[:e.pos])

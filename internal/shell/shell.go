@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/s501094/sara/internal/fishcomp"
 	"github.com/s501094/sara/internal/history"
 	"github.com/s501094/sara/internal/lexer"
 	"github.com/s501094/sara/internal/parser"
@@ -58,7 +59,8 @@ type Shell struct {
 	hostName    string
 	stderr      io.Writer
 	cmds        cmdIndex
-	Theme       *theme.Theme // nil disables highlighting
+	fish        *fishcomp.Loader // fish completion files; nil disables
+	Theme       *theme.Theme     // nil disables highlighting
 
 	// scripting
 	funcs       map[string]*funcDef
@@ -80,7 +82,7 @@ type Shell struct {
 }
 
 func New() *Shell {
-	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}, vars: map[string]string{}, funcs: map[string]*funcDef{}}
+	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}, vars: map[string]string{}, funcs: map[string]*funcDef{}, fish: fishcomp.NewLoader()}
 	s.home, _ = os.UserHomeDir()
 	// os/user works without a controlling terminal, unlike getlogin(3).
 	if u, err := user.Current(); err == nil {

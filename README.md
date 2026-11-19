@@ -96,7 +96,15 @@ echo 'pwd' | ./sara    # script from stdin
     holds the last one in ms
   - Define a `sara_prompt` function to replace the prompt entirely
     (`prompt_git` prints the git part)
-- ⬜ richer completions
+- ✅ **Completions from fish:** sara reads fish's completion files
+  (`~/.config/fish/completions`, vendor and built-in, about 960 here), so
+  options, subcommands and fixed arguments complete for most commands,
+  with descriptions. Subcommand-specific options only show after their
+  subcommand (`git commit --am<Tab>`); aliases complete like the command
+  they run. Anything fish computes with code is skipped
+- ✅ **Completion menu:** when Tab can't extend the word, a menu opens under
+  the line. Tab / ↓ / → select the next candidate, Shift+Tab / ↑ / ←
+  the previous, Enter keeps the choice, Esc puts back what you typed
 
 ## Layout
 
@@ -108,5 +116,6 @@ internal/shell/    execution, jobs, expansion/globbing, builtins, completion
 internal/line/     raw-mode line editor, history search
 internal/history/  persistent history file
 internal/theme/    fish color variables -> ANSI
+internal/fishcomp/ fish completion files -> option/subcommand specs
 legacy/            original Python version
 ```
