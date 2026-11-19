@@ -43,6 +43,11 @@ func (s *Shell) Complete(before string) (int, []Completion) {
 		cands = s.commandCandidates(partial)
 	case words[0] == "cd":
 		cands = plain(s.fileCandidates(partial, true))
+	case words[0] == "z" && !strings.HasPrefix(partial, "-"):
+		cands = s.zCandidates(words, partial)
+		if len(cands) == 0 {
+			cands = plain(s.fileCandidates(partial, true))
+		}
 	default:
 		fish, filesOK, found := s.fishCandidates(words, partial)
 		cands = fish

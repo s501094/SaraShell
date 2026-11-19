@@ -60,6 +60,7 @@ type Shell struct {
 	stderr      io.Writer
 	cmds        cmdIndex
 	fish        *fishcomp.Loader // fish completion files; nil disables
+	zPath       string           // z database; "" = ~/.local/share/sara/z
 	Theme       *theme.Theme     // nil disables highlighting
 
 	// scripting

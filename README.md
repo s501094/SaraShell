@@ -105,6 +105,14 @@ echo 'pwd' | ./sara    # script from stdin
 - ✅ **Completion menu:** when Tab can't extend the word, a menu opens under
   the line. Tab / ↓ / → select the next candidate, Shift+Tab / ↑ / ←
   the previous, Enter keeps the choice, Esc puts back what you typed
+- ✅ **`z` (frecency jumping):** every directory you `cd` into is recorded
+  in `~/.local/share/sara/z` (rupa/z format). `z foo` jumps to the most
+  frequently and recently used directory matching foo; `z work api`
+  matches terms in order, with the last in the final path component;
+  lowercase is case-insensitive. `z` lists the top entries, `z -l foo`
+  lists matches, `z -x` forgets the current directory, `z -` is `cd -`,
+  and `z <Tab>` completes matching directories. Deleted directories
+  drop out automatically
 
 ## Layout
 

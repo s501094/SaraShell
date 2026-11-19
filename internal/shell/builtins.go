@@ -50,6 +50,7 @@ func init() {
 		"unalias":    builtinUnalias,
 		"unset":      builtinUnset,
 		"wait":       builtinWait,
+		"z":          builtinZ,
 	}
 }
 
@@ -132,6 +133,9 @@ func builtinCd(s *Shell, args []string, std stdio) int {
 	wd, _ := os.Getwd()
 	os.Setenv("OLDPWD", old)
 	os.Setenv("PWD", wd)
+	if s.Interactive && wd != old {
+		s.zAdd(wd)
+	}
 	return 0
 }
 
