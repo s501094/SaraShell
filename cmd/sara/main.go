@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/term"
 
@@ -76,12 +77,14 @@ func interactive(sh *shell.Shell) {
 	ed.History = hist
 	ed.Highlight = sh.Highlight
 	ed.Suggest = hist.Suggest
+	sh.OnPromptChange = ed.Wake
 	if sh.Theme != nil {
 		ed.SuggestionStyle = sh.Theme.Autosuggestion
 	}
 	for !sh.Exited {
 		sh.ReapJobs()
 		sh.RefreshCommands()
+		ed.Reprompt = sh.Prompt
 		input, err := ed.ReadLine(sh.Prompt())
 		switch {
 		case errors.Is(err, line.ErrInterrupt):
@@ -95,6 +98,7 @@ func interactive(sh *shell.Shell) {
 			os.Exit(1)
 		}
 		// Keep reading while a construct is open (if ... fi, a trailing |).
+		ed.Reprompt = nil // keep the "> " prompt
 		for sh.Incomplete(input) {
 			more, err := ed.ReadLine("> ")
 			if err != nil { // Ctrl+C or Ctrl+D abandons the whole command
@@ -115,7 +119,9 @@ func interactive(sh *shell.Shell) {
 			hist.Add(input)
 		}
 		sh.ClearInterrupt()
+		start := time.Now()
 		sh.RunLine(input)
+		sh.SetDuration(time.Since(start))
 	}
 	sh.HangupJobs(false)
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -70,7 +71,12 @@ type Shell struct {
 	io          stdio                 // base streams; zero fields mean os.Std*
 	interrupted atomic.Bool           // Ctrl+C while running: stop loops
 	Interactive bool
-	args        []string // $0 followed by positional parameters
+
+	// prompt
+	LastDuration   time.Duration
+	git            gitState
+	OnPromptChange func()   // called (from any goroutine) when the prompt should be redrawn
+	args           []string // $0 followed by positional parameters
 }
 
 func New() *Shell {
@@ -92,24 +98,6 @@ func (s *Shell) Status() int {
 		return s.ExitCode
 	}
 	return s.LastStatus
-}
-
-// Prompt returns the colored user@host:cwd$ prompt; the $ turns red when
-// the previous command failed.
-func (s *Shell) Prompt() string {
-	cwd, err := os.Getwd()
-	if err != nil {
-		cwd = "?"
-	}
-	if s.home != "" && (cwd == s.home || strings.HasPrefix(cwd, s.home+"/")) {
-		cwd = "~" + cwd[len(s.home):]
-	}
-	mark := "$"
-	if s.LastStatus != 0 {
-		mark = red + "$" + reset
-	}
-	return fmt.Sprintf("%s%s%s@%s%s%s:%s%s%s%s ",
-		green, s.userName, reset, blue, s.hostName, reset, yellow, cwd, reset, mark)
 }
 
 // RunLine parses and runs one line (which may hold several lines of a

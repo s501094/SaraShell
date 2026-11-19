@@ -36,14 +36,18 @@ type Editor struct {
 	// autosuggestion), or "". It's shown dimmed after the cursor.
 	Suggest         func(line string) string
 	SuggestionStyle string // ANSI style for the suggestion; "" = dim
+	// Reprompt, if set, is called after Wake to get a new prompt.
+	Reprompt func() string
 
 	in  *bufio.Reader
 	out *bufio.Writer
 	fd  int
 
-	// Self-pipe that becomes readable when the terminal is resized, so a
-	// blocked read can wake up and redraw. -1 if unavailable.
-	winchR int
+	// Self-pipe that becomes readable when the terminal is resized (byte 0)
+	// or Wake is called (byte 1), so a blocked read can wake up and redraw.
+	// -1 if unavailable.
+	winchR, winchW int
+	searching      bool // Ctrl+R owns the prompt
 
 	// per-ReadLine state
 	prompt    string
@@ -63,10 +67,11 @@ func New() *Editor {
 		out:    bufio.NewWriter(os.Stdout),
 		fd:     int(os.Stdin.Fd()),
 		winchR: -1,
+		winchW: -1,
 	}
 	var p [2]int
 	if unix.Pipe2(p[:], unix.O_NONBLOCK|unix.O_CLOEXEC) == nil {
-		e.winchR = p[0]
+		e.winchR, e.winchW = p[0], p[1]
 		sigs := make(chan os.Signal, 1)
 		signal.Notify(sigs, syscall.SIGWINCH)
 		go func() {
@@ -94,18 +99,38 @@ func (e *Editor) readRune() (rune, int, error) {
 		}
 		if fds[1].Revents&unix.POLLIN != 0 {
 			var buf [64]byte
+			resize, wake := false, false
 			for {
-				if n, _ := unix.Read(e.winchR, buf[:]); n <= 0 {
+				n, _ := unix.Read(e.winchR, buf[:])
+				if n <= 0 {
 					break
 				}
+				for _, b := range buf[:n] {
+					resize = resize || b == 0
+					wake = wake || b == 1
+				}
 			}
-			e.resized()
+			if wake && e.Reprompt != nil && !e.searching {
+				e.prompt = e.Reprompt()
+				e.promptW = visibleWidth(e.prompt)
+			}
+			if resize || wake {
+				e.resized()
+			}
 		}
 		if fds[0].Revents != 0 {
 			break
 		}
 	}
 	return e.in.ReadRune()
+}
+
+// Wake makes a blocked ReadLine call Reprompt and redraw. Safe to call
+// from any goroutine; if no ReadLine is running it happens on the next.
+func (e *Editor) Wake() {
+	if e.winchW >= 0 {
+		unix.Write(e.winchW, []byte{1})
+	}
 }
 
 // resized redraws after a terminal resize. Terminals reflow wrapped lines,
@@ -421,8 +446,8 @@ func (e *Editor) reverseSearch() bool {
 	lines := e.histLines()
 	origBuf, origPos := string(e.buf), e.pos
 	origPrompt, origW := e.prompt, e.promptW
-	e.noSuggest = true
-	defer func() { e.prompt, e.promptW, e.noSuggest = origPrompt, origW, false }()
+	e.noSuggest, e.searching = true, true
+	defer func() { e.prompt, e.promptW, e.noSuggest, e.searching = origPrompt, origW, false, false }()
 
 	var query []rune
 	idx, failed := len(lines), false

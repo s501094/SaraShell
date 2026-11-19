@@ -86,7 +86,17 @@ echo 'pwd' | ./sara    # script from stdin
   - Unfinished input (open `if`, trailing `|`, open quote) continues on a
     `> ` prompt. Multi-line commands are saved to history as one entry
   - Ctrl+C stops a running loop, not just the current command
-- ⬜ git-aware prompt, richer completions
+- ✅ **Prompt:** `user@host:~/dir (branch*) 4.2s $`
+  - The branch is read from `.git` directly (worktrees and submodules
+    included), with `|rebase` / `|merge` during those
+  - `*` means uncommitted or untracked changes. It comes from a background
+    `git status`, so the prompt never waits on a slow repo, and it redraws
+    itself when the answer arrives
+  - Commands that take 3s or more show their duration; `$CMD_DURATION`
+    holds the last one in ms
+  - Define a `sara_prompt` function to replace the prompt entirely
+    (`prompt_git` prints the git part)
+- ⬜ richer completions
 
 ## Layout
 
