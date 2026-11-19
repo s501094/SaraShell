@@ -436,9 +436,9 @@ func TestCommandSubstitution(t *testing.T) {
 	s := New()
 	tests := []struct{ in, want string }{
 		{`echo $(echo hi)`, "hi\n"},
-		{`echo "[$(printf 'a\n\n')]"`, "[a]\n"},             // trailing newlines trimmed
+		{`echo "[$(printf 'a\n\n')]"`, "[a]\n"},                // trailing newlines trimmed
 		{`printf '<%s>' $(echo a b   c); echo`, "<a><b><c>\n"}, // unquoted splits
-		{`printf '<%s>' "$(echo a b)"; echo`, "<a b>\n"},      // quoted doesn't
+		{`printf '<%s>' "$(echo a b)"; echo`, "<a b>\n"},       // quoted doesn't
 		{`printf '<%s>' x$(echo 'a b')y; echo`, "<xa><by>\n"},
 		{`printf '<%s>' x$(echo ' a ')y; echo`, "<x><a><y>\n"},
 		{`printf '<%s>' $(true) z; echo`, "<z>\n"}, // empty output vanishes

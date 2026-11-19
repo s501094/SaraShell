@@ -21,6 +21,7 @@ func init() {
 		"bg":      builtinBg,
 		"cd":      builtinCd,
 		"echo":    builtinEcho,
+		"disown":  builtinDisown,
 		"exec":    builtinExec,
 		"exit":    builtinExit,
 		"export":  builtinExport,
@@ -387,6 +388,37 @@ func builtinBg(s *Shell, args []string, std stdio) int {
 	s.continueJob(job)
 	fmt.Fprintf(std.out, "[%d]+ %s &\n", job.ID, job.Text)
 	return 0
+}
+
+// builtinDisown removes jobs from the job table, so they keep running
+// after sara exits or the terminal closes. "disown -a" removes all.
+func builtinDisown(s *Shell, args []string, std stdio) int {
+	s.ReapJobs()
+	if len(args) > 1 && args[1] == "-a" {
+		for _, j := range append([]*Job(nil), s.jobs...) {
+			s.removeJob(j)
+		}
+		return 0
+	}
+	specs := args[1:]
+	if len(specs) == 0 {
+		specs = []string{""}
+	}
+	status := 0
+	for _, spec := range specs {
+		j, err := s.findJob(spec)
+		if err != nil {
+			fmt.Fprintf(std.err, "sara: disown: %v\n", err)
+			status = 1
+			continue
+		}
+		// A disowned stopped job could never be resumed; wake it first.
+		if j.stopped() {
+			s.continueJob(j)
+		}
+		s.removeJob(j)
+	}
+	return status
 }
 
 func builtinWait(s *Shell, args []string, std stdio) int {

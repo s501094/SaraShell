@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -41,6 +42,7 @@ type Shell struct {
 	pgid       int
 	tmodes     *unix.Termios
 	jobs       []*Job
+	jobsMu     sync.Mutex // guards jobs against HangupJobs on the signal goroutine
 	lastBgPid  int
 	exitWarned bool
 

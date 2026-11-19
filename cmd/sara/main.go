@@ -45,9 +45,13 @@ func interactive(sh *shell.Shell) {
 	// signal.Ignore, caught signals reset to default in child processes,
 	// so Ctrl+C / Ctrl+Z still work on the programs you run.
 	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGHUP)
 	go func() {
-		for range sigs {
+		for sig := range sigs {
+			if sig == syscall.SIGHUP { // terminal closed: take every job with us
+				sh.HangupJobs(true)
+				os.Exit(128 + int(syscall.SIGHUP))
+			}
 		}
 	}()
 	if err := sh.EnableJobControl(); err != nil {
@@ -88,4 +92,5 @@ func interactive(sh *shell.Shell) {
 		}
 		sh.RunLine(input)
 	}
+	sh.HangupJobs(false)
 }

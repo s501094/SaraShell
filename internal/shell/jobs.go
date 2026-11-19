@@ -384,6 +384,8 @@ func (s *Shell) ReapJobs() {
 }
 
 func (s *Shell) addJob(job *Job) {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
 	for _, j := range s.jobs {
 		if j == job {
 			return
@@ -397,6 +399,8 @@ func (s *Shell) addJob(job *Job) {
 }
 
 func (s *Shell) removeJob(job *Job) {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
 	for i, j := range s.jobs {
 		if j == job {
 			s.jobs = append(s.jobs[:i], s.jobs[i+1:]...)
@@ -435,6 +439,25 @@ func (s *Shell) continueJob(job *Job) {
 		st.stopped = false
 	}
 	syscall.Kill(-job.Pgid, syscall.SIGCONT)
+}
+
+// HangupJobs is called when sara exits. Stopped jobs get SIGHUP then
+// SIGCONT (a stopped process can't act on SIGHUP), as bash does; running
+// background jobs are left alone unless all is set, which is used when
+// the terminal itself hangs up. Jobs removed with disown are never touched.
+//
+// It may run on the signal goroutine, so it only reads the job list under
+// jobsMu and sends SIGCONT unconditionally instead of checking state.
+func (s *Shell) HangupJobs(all bool) {
+	s.jobsMu.Lock()
+	defer s.jobsMu.Unlock()
+	for _, j := range s.jobs {
+		if j.Pgid == 0 || (!all && !j.stopped()) {
+			continue
+		}
+		syscall.Kill(-j.Pgid, syscall.SIGHUP)
+		syscall.Kill(-j.Pgid, syscall.SIGCONT)
+	}
 }
 
 func (s *Shell) hasStoppedJobs() bool {
