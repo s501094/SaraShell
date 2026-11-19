@@ -44,6 +44,7 @@ type Shell struct {
 	exitWarned bool
 
 	aliases     map[string]string
+	vars        map[string]string // shell variables that are not exported
 	sourceDepth int
 	prevDir     string
 	home        string
@@ -56,7 +57,7 @@ type Shell struct {
 }
 
 func New() *Shell {
-	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}}
+	s := &Shell{stderr: os.Stderr, aliases: map[string]string{}, vars: map[string]string{}}
 	s.home, _ = os.UserHomeDir()
 	// os/user works without a controlling terminal, unlike getlogin(3).
 	if u, err := user.Current(); err == nil {
@@ -144,9 +145,9 @@ func (s *Shell) runPipeline(p parser.Pipeline, text string) int {
 			if err != nil {
 				return 1
 			}
-			for _, a := range assigns { // bare NAME=value sets it in the shell
+			for _, a := range assigns { // bare NAME=value sets a shell variable
 				k, v, _ := strings.Cut(a, "=")
-				os.Setenv(k, v)
+				s.setVar(k, v)
 			}
 			return 0
 		}

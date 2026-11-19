@@ -30,6 +30,7 @@ func init() {
 		"jobs":    builtinJobs,
 		"kill":    builtinKill,
 		"pwd":     builtinPwd,
+		"set":     builtinSet,
 		"source":  builtinSource,
 		"true":    func(*Shell, []string, stdio) int { return 0 },
 		"type":    builtinType,
@@ -121,7 +122,7 @@ func builtinCd(s *Shell, args []string, std stdio) int {
 	return 0
 }
 
-func builtinExport(_ *Shell, args []string, std stdio) int {
+func builtinExport(s *Shell, args []string, std stdio) int {
 	if len(args) == 1 {
 		env := os.Environ()
 		sort.Strings(env)
@@ -139,18 +140,45 @@ func builtinExport(_ *Shell, args []string, std stdio) int {
 			status = 1
 			continue
 		}
-		if hasVal {
-			os.Setenv(k, v)
-		} else if _, ok := os.LookupEnv(k); !ok {
-			os.Setenv(k, "")
+		if !hasVal {
+			if local, ok := s.vars[k]; ok {
+				v = local
+			} else if cur, ok := os.LookupEnv(k); ok {
+				v = cur
+			}
 		}
+		delete(s.vars, k)
+		os.Setenv(k, v)
 	}
 	return status
 }
 
-func builtinUnset(_ *Shell, args []string, _ stdio) int {
+func builtinUnset(s *Shell, args []string, _ stdio) int {
 	for _, k := range args[1:] {
+		delete(s.vars, k)
 		os.Unsetenv(k)
+	}
+	return 0
+}
+
+// builtinSet lists shell variables (not exported ones; see export).
+// "set -- a b c" replaces the positional parameters.
+func builtinSet(s *Shell, args []string, std stdio) int {
+	if len(args) > 1 && args[1] == "--" {
+		s.args = append([]string{s.lookupVar("0")}, args[2:]...)
+		return 0
+	}
+	if len(args) > 1 {
+		fmt.Fprintln(std.err, "usage: set [-- args...]")
+		return 2
+	}
+	names := make([]string, 0, len(s.vars))
+	for n := range s.vars {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		fmt.Fprintf(std.out, "%s=%s\n", n, shellQuote(s.vars[n]))
 	}
 	return 0
 }

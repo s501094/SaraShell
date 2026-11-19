@@ -302,8 +302,60 @@ func TestAssignmentPrefix(t *testing.T) {
 		t.Fatal("prefix assignment leaked into the shell")
 	}
 	run(t, s, `SARA_A=two`)
-	if os.Getenv("SARA_A") != "two" {
-		t.Fatal("bare assignment did not set the variable")
+	if out, _, _ := run(t, s, `echo $SARA_A`); out != "two\n" {
+		t.Fatalf("bare assignment did not set the variable: %q", out)
+	}
+	if _, set := os.LookupEnv("SARA_A"); set {
+		t.Fatal("bare assignment was exported")
+	}
+}
+
+func TestShellVarsAreNotExported(t *testing.T) {
+	s := New()
+	t.Cleanup(func() { os.Unsetenv("SARA_SECRET"); os.Unsetenv("SARA_EXP") })
+	out, _, _ := run(t, s, `SARA_SECRET=abc; env | grep -c SARA_SECRET; echo "$SARA_SECRET"`)
+	if out != "0\nabc\n" {
+		t.Fatalf("got %q", out)
+	}
+	// export promotes the existing shell variable.
+	out, _, _ = run(t, s, `export SARA_SECRET; sh -c 'echo $SARA_SECRET'`)
+	if out != "abc\n" {
+		t.Fatalf("export: got %q", out)
+	}
+	// Assigning to an exported variable updates the environment.
+	run(t, s, `export SARA_EXP=1; SARA_EXP=2`)
+	if os.Getenv("SARA_EXP") != "2" {
+		t.Fatal("exported variable not updated")
+	}
+	run(t, s, `unset SARA_SECRET`)
+	if out, _, _ := run(t, s, `echo "[$SARA_SECRET]"`); out != "[]\n" {
+		t.Fatalf("unset: got %q", out)
+	}
+}
+
+func TestShellVarsReachSubshells(t *testing.T) {
+	s := New()
+	out, _, _ := run(t, s, `LOCALV="it's here"; cd / | echo "$LOCALV"`)
+	if out != "it's here\n" {
+		t.Fatalf("pipeline: got %q", out)
+	}
+	out, _, _ = run(t, s, `LOCALV=bg; true && echo $LOCALV & wait`)
+	if out != "bg\n" {
+		t.Fatalf("background chain: got %q", out)
+	}
+}
+
+func TestPositionalParams(t *testing.T) {
+	s := New()
+	s.SetArgs([]string{"script.sh", "a b", "c"})
+	out, _, _ := run(t, s, `echo "$0|$1|$2|$3|$#|$*"; printf '[%s]' "$@"; echo; printf '[%s]' $@`)
+	want := "script.sh|a b|c||2|a b c\n[a b][c]\n[a b][c]"
+	if out != want {
+		t.Fatalf("got %q want %q", out, want)
+	}
+	run(t, s, `set -- x y z`)
+	if out, _, _ := run(t, s, `echo $# $2`); out != "3 y\n" {
+		t.Fatalf("set --: got %q", out)
 	}
 }
 

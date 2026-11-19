@@ -44,7 +44,7 @@ func TestLex(t *testing.T) {
 		{`echo "" x`, []string{"echo", "", "x"}},
 		{`echo a"b"'c'`, []string{"echo", "abc"}},
 		{`echo $NAME ${NAME}x "$NAME!" '$NAME'`, []string{"echo", "sara", "sarax", "sara!", "$NAME"}},
-		{`echo $? $ $1x`, []string{"echo", "3", "$", "$1x"}},
+		{`echo $? $ $1x`, []string{"echo", "3", "$", "x"}}, // $1 is a positional parameter
 		{`echo "say \"hi\" \$5"`, []string{"echo", `say "hi" $5`}},
 		{`ls ~ ~/src a~b`, []string{"ls", "/home/t", "/home/t/src", "a~b"}},
 		{`echo hi # comment`, []string{"echo", "hi"}},

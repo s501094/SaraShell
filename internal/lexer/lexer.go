@@ -42,7 +42,7 @@ type PartKind int
 
 const (
 	Lit   PartKind = iota // literal text
-	Var                   // $NAME, ${NAME}, $?, $!, $$
+	Var                   // $NAME, ${NAME}, $?, $!, $$, $#, $@, $*, $0-$9
 	Tilde                 // leading ~
 )
 
@@ -254,7 +254,7 @@ func varRef(r []rune, i int) (Part, int, bool) {
 		return Part{}, 0, false
 	}
 	switch c := r[j]; {
-	case c == '?' || c == '!' || c == '$':
+	case c == '?' || c == '!' || c == '$' || c == '#' || c == '@' || c == '*' || c >= '0' && c <= '9':
 		return Part{Kind: Var, Text: string(c)}, j + 1, true
 	case c == '{':
 		end := indexRune(r, j+1, '}')

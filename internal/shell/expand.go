@@ -23,14 +23,61 @@ func (s *Shell) lookupVar(name string) string {
 			return ""
 		}
 		return strconv.Itoa(s.lastBgPid)
+	case "0":
+		if len(s.args) == 0 {
+			return "sara"
+		}
+		return s.args[0]
+	case "#":
+		return strconv.Itoa(len(s.positional()))
+	case "@", "*":
+		return strings.Join(s.positional(), " ")
+	}
+	if n, err := strconv.Atoi(name); err == nil && n > 0 {
+		if pos := s.positional(); n <= len(pos) {
+			return pos[n-1]
+		}
+		return ""
+	}
+	if v, ok := s.vars[name]; ok {
+		return v
 	}
 	return os.Getenv(name)
+}
+
+// positional returns $1, $2, ...
+func (s *Shell) positional() []string {
+	if len(s.args) < 2 {
+		return nil
+	}
+	return s.args[1:]
+}
+
+// setVar assigns a variable. Exported variables stay exported (their new
+// value goes to child processes); anything else is a shell variable that
+// child processes never see.
+func (s *Shell) setVar(k, v string) {
+	if _, exported := os.LookupEnv(k); exported {
+		os.Setenv(k, v)
+		return
+	}
+	s.vars[k] = v
 }
 
 // expandWord turns one word into zero or more arguments: variables and ~ are
 // substituted, unquoted glob characters are matched against the filesystem,
 // and an unquoted variable that expands to nothing disappears.
 func (s *Shell) expandWord(w lexer.Word) []string {
+	// "$@" and $@ expand to one argument per positional parameter.
+	if at, ok := soleAtVar(w); ok {
+		var out []string
+		for _, a := range s.positional() {
+			if a != "" || at.Quoted {
+				out = append(out, a)
+			}
+		}
+		return out
+	}
 	var str, pat strings.Builder
 	keep, glob := false, false
 	for _, p := range w {
@@ -65,6 +112,23 @@ func (s *Shell) expandWord(w lexer.Word) []string {
 		return nil
 	}
 	return []string{str.String()}
+}
+
+// soleAtVar reports whether w is just $@ (ignoring empty literals, which
+// "..." produces).
+func soleAtVar(w lexer.Word) (lexer.Part, bool) {
+	var at lexer.Part
+	found := false
+	for _, p := range w {
+		switch {
+		case p.Kind == lexer.Lit && p.Text == "":
+		case p.Kind == lexer.Var && p.Text == "@" && !found:
+			at, found = p, true
+		default:
+			return lexer.Part{}, false
+		}
+	}
+	return at, found
 }
 
 // expandString expands a word to a single string with no globbing.

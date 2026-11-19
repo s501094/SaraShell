@@ -21,9 +21,11 @@ import (
 func main() {
 	sh := shell.New()
 	switch {
-	case len(os.Args) > 2 && os.Args[1] == "-c": // sara -c 'command'
+	case len(os.Args) > 2 && os.Args[1] == "-c": // sara -c 'command' [$0 args...]
+		sh.SetArgs(os.Args[3:])
 		sh.RunLine(os.Args[2])
-	case len(os.Args) > 1: // sara script.sh
+	case len(os.Args) > 1: // sara script.sh [args...]
+		sh.SetArgs(os.Args[1:])
 		f, err := os.Open(os.Args[1])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sara:", err)

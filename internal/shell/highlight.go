@@ -289,7 +289,7 @@ func varLen(r []rune, i int) int {
 		return 0
 	}
 	switch c := r[j]; {
-	case c == '?' || c == '!' || c == '$':
+	case strings.ContainsRune("?!$#@*0123456789", c):
 		return 2
 	case c == '{':
 		for k := j + 1; k < len(r); k++ {

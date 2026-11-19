@@ -312,13 +312,15 @@ func (s *Shell) launchBackground(ao parser.AndOr, text string) int {
 	if len(ao.Pipes) == 1 && !s.hasBuiltin(ao.Pipes[0]) {
 		job = s.startJob(ao.Pipes[0], text, false)
 	} else {
-		self, err := os.Executable()
+		argv, err := s.subshellArgv(ao.String())
 		if err != nil {
 			s.errorf("cannot run in background: %v", err)
 			return 1
 		}
-		q := func(v string) lexer.Word { return lexer.Word{{Kind: lexer.Lit, Text: v, Quoted: true}} }
-		cmd := parser.Command{Words: []lexer.Word{q(self), q("-c"), q(ao.String())}}
+		cmd := parser.Command{}
+		for _, a := range argv {
+			cmd.Words = append(cmd.Words, lexer.Word{{Kind: lexer.Lit, Text: a, Quoted: true}})
+		}
 		job = s.startJob(parser.Pipeline{cmd}, text, false)
 	}
 	if job.Pgid == 0 { // nothing started, e.g. command not found

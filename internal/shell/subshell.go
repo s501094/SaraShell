@@ -2,6 +2,7 @@ package shell
 
 import (
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -58,8 +59,23 @@ func pipeSafe(args []string) bool {
 	return false
 }
 
-// varPrelude is prepended to subshell scripts to recreate shell state.
-func (s *Shell) varPrelude() string { return "" }
+// varPrelude is prepended to subshell scripts to recreate the shell
+// variables, which (unlike exported ones) the child can't inherit.
+func (s *Shell) varPrelude() string {
+	if len(s.vars) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(s.vars))
+	for n := range s.vars {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, n := range names {
+		b.WriteString(n + "=" + shellQuote(s.vars[n]) + "; ")
+	}
+	return b.String()
+}
 
 // SetArgs sets $0 and the positional parameters ($1, $2, ...). With no
 // arguments $0 is "sara".
