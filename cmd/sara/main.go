@@ -71,6 +71,10 @@ func interactive(sh *shell.Shell) {
 	ed.Complete = sh.Complete
 	ed.History = hist
 	ed.Highlight = sh.Highlight
+	ed.Suggest = hist.Suggest
+	if sh.Theme != nil {
+		ed.SuggestionStyle = sh.Theme.Autosuggestion
+	}
 	for !sh.Exited {
 		sh.ReapJobs()
 		sh.RefreshCommands()

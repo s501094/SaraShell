@@ -32,6 +32,10 @@ type Editor struct {
 	Complete  Completer
 	Highlight func(line string) string // adds colors; must not change visible text
 	History   *history.History         // may be nil
+	// Suggest returns a full line starting with the input (fish-style
+	// autosuggestion), or "". It's shown dimmed after the cursor.
+	Suggest         func(line string) string
+	SuggestionStyle string // ANSI style for the suggestion; "" = dim
 
 	in  *bufio.Reader
 	out *bufio.Writer
@@ -49,6 +53,8 @@ type Editor struct {
 	cursorRow int    // rows between the prompt's first row and the cursor
 	histIdx   int    // position while browsing history; len(lines) = editing
 	draft     string // what was typed before browsing; also the search prefix
+	suggest   []rune // suggested text after the end of buf, as last drawn
+	noSuggest bool   // hide the suggestion (final draw, searching)
 }
 
 func New() *Editor {
@@ -135,9 +141,12 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 	e.prompt, e.promptW = prompt, visibleWidth(prompt)
 	e.buf, e.pos, e.cursorRow = e.buf[:0], 0, 0
 	e.histIdx, e.draft = len(e.histLines()), ""
+	e.suggest, e.noSuggest = nil, false
+	defer func() { e.noSuggest = false }()
 
 	accept := func() (string, error) {
 		e.pos = len(e.buf)
+		e.noSuggest = true // don't leave the suggestion on screen
 		e.refresh()
 		e.write("\r\n")
 		return string(e.buf), nil
@@ -155,6 +164,7 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			return accept()
 		case 3: // Ctrl+C
 			e.pos = len(e.buf)
+			e.noSuggest = true
 			e.refresh()
 			e.write("^C\r\n")
 			return "", ErrInterrupt
@@ -171,12 +181,12 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			}
 		case 1: // Ctrl+A
 			e.pos = 0
-		case 5: // Ctrl+E
-			e.pos = len(e.buf)
+		case 5: // Ctrl+E: end of line, then take the suggestion
+			e.end()
 		case 2: // Ctrl+B
 			e.move(-1)
 		case 6: // Ctrl+F
-			e.move(1)
+			e.forward()
 		case 11: // Ctrl+K
 			e.buf = e.buf[:e.pos]
 		case 21: // Ctrl+U
@@ -204,19 +214,23 @@ func (e *Editor) ReadLine(prompt string) (string, error) {
 			case "B":
 				e.histMove(1)
 			case "C":
-				e.move(1)
+				e.forward()
 			case "D":
 				e.move(-1)
 			case "H", "1~", "7~":
 				e.pos = 0
 			case "F", "4~", "8~":
-				e.pos = len(e.buf)
+				e.end()
 			case "3~":
 				e.deleteAt(e.pos)
 			case "1;5D", "1;3D", "alt-b": // Ctrl/Alt+Left
 				e.pos = e.wordLeft()
 			case "1;5C", "1;3C", "alt-f": // Ctrl/Alt+Right
-				e.pos = e.wordRight()
+				if e.pos == len(e.buf) && len(e.suggest) > 0 {
+					e.acceptSuggestionWord()
+				} else {
+					e.pos = e.wordRight()
+				}
 			case "200~":
 				e.insert(e.readPaste())
 			case "alt-d":
@@ -294,6 +308,47 @@ func (e *Editor) readPaste() []rune {
 	return clean
 }
 
+// forward moves right, or takes the whole suggestion at the end of line.
+func (e *Editor) forward() {
+	if e.pos == len(e.buf) && len(e.suggest) > 0 {
+		e.buf = append(e.buf, e.suggest...)
+		e.pos = len(e.buf)
+		return
+	}
+	e.move(1)
+}
+
+func (e *Editor) end() {
+	e.pos = len(e.buf)
+	e.forward()
+}
+
+// acceptSuggestionWord takes the suggestion up to the end of its next word.
+func (e *Editor) acceptSuggestionWord() {
+	i := 0
+	for i < len(e.suggest) && e.suggest[i] == ' ' {
+		i++
+	}
+	for i < len(e.suggest) && e.suggest[i] != ' ' {
+		i++
+	}
+	e.buf = append(e.buf, e.suggest[:i]...)
+	e.pos = len(e.buf)
+}
+
+// updateSuggestion recomputes the suggestion for the current input. It is
+// only shown with the cursor at the end of a non-empty line.
+func (e *Editor) updateSuggestion() {
+	e.suggest = nil
+	if e.Suggest == nil || e.noSuggest || len(e.buf) == 0 || e.pos != len(e.buf) {
+		return
+	}
+	cur := string(e.buf)
+	if s := e.Suggest(cur); len(s) > len(cur) && strings.HasPrefix(s, cur) {
+		e.suggest = []rune(s[len(cur):])
+	}
+}
+
 func (e *Editor) move(d int) {
 	e.pos = max(0, min(len(e.buf), e.pos+d))
 }
@@ -366,7 +421,8 @@ func (e *Editor) reverseSearch() bool {
 	lines := e.histLines()
 	origBuf, origPos := string(e.buf), e.pos
 	origPrompt, origW := e.prompt, e.promptW
-	defer func() { e.prompt, e.promptW = origPrompt, origW }()
+	e.noSuggest = true
+	defer func() { e.prompt, e.promptW, e.noSuggest = origPrompt, origW, false }()
 
 	var query []rune
 	idx, failed := len(lines), false
@@ -491,8 +547,16 @@ func (e *Editor) refresh() {
 	}
 	// Pasted newlines and tabs are shown as one column each.
 	e.out.WriteString(displayReplacer.Replace(text))
+	e.updateSuggestion()
+	if len(e.suggest) > 0 {
+		style := e.SuggestionStyle
+		if style == "" {
+			style = "\x1b[2m"
+		}
+		e.out.WriteString(style + displayReplacer.Replace(string(e.suggest)) + "\x1b[0m")
+	}
 
-	total := e.promptW + bufWidth(e.buf)
+	total := e.promptW + bufWidth(e.buf) + bufWidth(e.suggest)
 	if total > 0 && total%w == 0 {
 		e.out.WriteString("\r\n") // force the pending wrap so the math holds
 	}

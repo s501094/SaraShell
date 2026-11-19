@@ -29,3 +29,19 @@ func TestHistory(t *testing.T) {
 		t.Fatalf("after clear: %q", h3.Lines)
 	}
 }
+
+func TestSuggest(t *testing.T) {
+	h := &History{Max: 10}
+	for _, l := range []string{"git status", "git commit", "ls"} {
+		h.Add(l)
+	}
+	if got := h.Suggest("git"); got != "git commit" {
+		t.Fatalf("newest match: %q", got)
+	}
+	if got := h.Suggest("ls"); got != "" {
+		t.Fatalf("exact match should not suggest: %q", got)
+	}
+	if got := h.Suggest(""); got != "" {
+		t.Fatalf("empty prefix: %q", got)
+	}
+}

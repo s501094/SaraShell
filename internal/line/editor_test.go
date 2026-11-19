@@ -85,3 +85,57 @@ func TestRefreshShowsNewlinesAsOneColumn(t *testing.T) {
 		t.Fatalf("got %q", s)
 	}
 }
+
+func suggestEditor() (*Editor, *bytes.Buffer) {
+	e, out := testEditor("")
+	e.prompt, e.promptW = "$ ", 2
+	e.Suggest = func(l string) string {
+		if strings.HasPrefix("git commit -m fix", l) {
+			return "git commit -m fix"
+		}
+		return ""
+	}
+	return e, out
+}
+
+func TestSuggestionDrawnDimAfterCursor(t *testing.T) {
+	e, out := suggestEditor()
+	e.buf, e.pos = []rune("git c"), 5
+	e.refresh()
+	s := out.String()
+	if !strings.Contains(s, "git c\x1b[2mommit -m fix\x1b[0m") {
+		t.Fatalf("suggestion not drawn: %q", s)
+	}
+	// Cursor stays after "git c": column 2+5.
+	if !strings.HasSuffix(s, "\r\x1b[7C") {
+		t.Fatalf("cursor moved into the suggestion: %q", s)
+	}
+}
+
+func TestSuggestionAccept(t *testing.T) {
+	e, _ := suggestEditor()
+	e.buf, e.pos = []rune("git"), 3
+	e.refresh()
+	e.acceptSuggestionWord()
+	if string(e.buf) != "git commit" {
+		t.Fatalf("word accept: %q", string(e.buf))
+	}
+	e.refresh()
+	e.forward()
+	if string(e.buf) != "git commit -m fix" || e.pos != len(e.buf) {
+		t.Fatalf("full accept: %q", string(e.buf))
+	}
+}
+
+func TestNoSuggestionMidLine(t *testing.T) {
+	e, out := suggestEditor()
+	e.buf, e.pos = []rune("git c"), 2
+	e.refresh()
+	if strings.Contains(out.String(), "ommit") {
+		t.Fatal("suggestion shown with cursor mid-line")
+	}
+	e.forward() // plain cursor move, no accept
+	if string(e.buf) != "git c" || e.pos != 3 {
+		t.Fatalf("buf %q pos %d", string(e.buf), e.pos)
+	}
+}

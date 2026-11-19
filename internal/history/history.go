@@ -76,6 +76,20 @@ func (h *History) Add(line string) {
 	}
 }
 
+// Suggest returns the newest entry that starts with prefix and is longer
+// than it, or "".
+func (h *History) Suggest(prefix string) string {
+	if prefix == "" {
+		return ""
+	}
+	for i := len(h.Lines) - 1; i >= 0; i-- {
+		if l := h.Lines[i]; len(l) > len(prefix) && strings.HasPrefix(l, prefix) {
+			return l
+		}
+	}
+	return ""
+}
+
 // Clear empties the history and its file.
 func (h *History) Clear() {
 	h.Lines = nil
