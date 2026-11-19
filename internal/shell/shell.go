@@ -52,6 +52,7 @@ type Shell struct {
 	stderr      io.Writer
 	cmds        cmdIndex
 	Theme       *theme.Theme // nil disables highlighting
+	args        []string     // $0 followed by positional parameters
 }
 
 func New() *Shell {

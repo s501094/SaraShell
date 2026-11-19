@@ -350,3 +350,31 @@ func TestSource(t *testing.T) {
 		t.Fatalf("got %q", out)
 	}
 }
+
+func TestStatefulBuiltinsInPipelineDontTouchShell(t *testing.T) {
+	dir := inTempDir(t)
+	s := New()
+	run(t, s, `cd / | cat`)
+	if wd, _ := os.Getwd(); wd != dir {
+		t.Fatalf("cd in a pipeline moved the shell to %s", wd)
+	}
+	run(t, s, `exit 3 | cat`)
+	if s.Exited {
+		t.Fatal("exit in a pipeline exited the shell")
+	}
+	run(t, s, `alias zz=yy | cat; export PIPEVAR=1 | cat`)
+	if _, ok := s.aliases["zz"]; ok {
+		t.Fatal("alias in a pipeline changed the shell")
+	}
+	if _, ok := os.LookupEnv("PIPEVAR"); ok {
+		t.Fatal("export in a pipeline changed the shell")
+	}
+	// Status of a subshell stage still comes through.
+	if _, _, st := run(t, s, `true | exit 4`); st != 4 {
+		t.Fatalf("status %d, want 4", st)
+	}
+	// Print-only builtins still work in-process.
+	if out, _, _ := run(t, s, `alias | cat; echo ok | cat`); !strings.HasSuffix(out, "ok\n") {
+		t.Fatalf("got %q", out)
+	}
+}

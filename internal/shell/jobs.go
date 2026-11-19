@@ -160,15 +160,25 @@ func (s *Shell) startJob(p parser.Pipeline, text string, fg bool) *Job {
 			closeAll(owned)
 			job.addDone(0)
 		default:
-			s.startStage(job, args, assigns, std, owned, fg)
+			s.startStage(job, args, assigns, std, owned, fg, len(p) > 1)
 		}
 		in = nextIn
 	}
 	return job
 }
 
-func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []*os.File, fg bool) {
-	if b, ok := builtins[args[0]]; ok {
+func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []*os.File, fg, inPipeline bool) {
+	if b, ok := builtins[args[0]]; ok && inPipeline && !pipeSafe(args) {
+		// Run it in a child sara so it can't change this shell's state.
+		argv, err := s.subshellArgv(quoteCommand(assigns, args))
+		if err != nil {
+			closeAll(owned)
+			s.errorf("%s: %v", args[0], err)
+			job.addDone(126)
+			return
+		}
+		args, assigns = argv, nil
+	} else if ok {
 		st := &stage{ch: make(chan int, 1)}
 		job.stages = append(job.stages, st)
 		go func() {
