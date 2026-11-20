@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -39,6 +40,7 @@ func (s *Shell) Prompt() string {
 	if s.home != "" && (cwd == s.home || strings.HasPrefix(cwd, s.home+"/")) {
 		short = "~" + cwd[len(s.home):]
 	}
+	short = printable(short, 1<<20) // a directory name can hold escape sequences
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s%s%s@%s%s%s:%s%s%s", green, s.userName, reset, blue, s.hostName, reset, yellow, short, reset)
 	if g := s.gitPrompt(cwd, true); g != "" {
@@ -96,7 +98,8 @@ func (s *Shell) customPrompt(fn *funcDef) string {
 	case <-done:
 	case <-time.After(2 * time.Second): // something kept the pipe open
 	}
-	r.Close()
+	r.Close() // unblocks the copy if it is still reading
+	<-done    // before buf is read
 	out := strings.TrimRight(buf.String(), "\n")
 	if out == "" {
 		return "$ "
@@ -221,11 +224,23 @@ func (g *gitState) wait() {
 
 // gitDirty runs git status: 1 if anything is modified, staged or
 // untracked, 0 if clean, -1 if it failed or timed out.
+//
+// The prompt runs this in whatever directory you cd into, including
+// repositories you didn't create (an unpacked archive brings its .git/config
+// along). Settings there can make `git status` run commands: core.fsmonitor
+// and filter drivers. Those are overridden unless they come from your own
+// global or system config, and hooks are switched off.
 func gitDirty(root string, timeout time.Duration) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "status", "--porcelain", "--ignore-submodules=dirty")
-	// Don't take index.lock just to show a prompt.
+	safe, ok := gitSafetyArgs(ctx, root)
+	if !ok {
+		return -1
+	}
+	args := append([]string{"-C", root}, safe...)
+	args = append(args, "status", "--porcelain", "--ignore-submodules=dirty")
+	cmd := exec.CommandContext(ctx, "git", args...)
+	// Don't take index.lock (or write the index) just to show a prompt.
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
@@ -235,6 +250,63 @@ func gitDirty(root string, timeout time.Duration) int {
 		return 1
 	}
 	return 0
+}
+
+// gitSafetyArgs returns -c options that neutralize command-running settings
+// from the repository's own config (local, worktree, or files they
+// include). ok is false if that can't be done, and git must not run.
+func gitSafetyArgs(ctx context.Context, root string) (args []string, ok bool) {
+	args = []string{"-c", "core.hooksPath=/dev/null"}
+	const keys = `^(core\.fsmonitor|filter\..*\.(clean|smudge|process))$`
+	list := func(scoped bool) ([]byte, error) {
+		a := []string{"-C", root, "config", "--name-only", "--get-regexp", keys}
+		if scoped {
+			a = []string{"-C", root, "config", "--show-scope", "--name-only", "--get-regexp", keys}
+		}
+		out, err := exec.CommandContext(ctx, "git", a...).Output()
+		if e, isExit := err.(*exec.ExitError); isExit && e.ExitCode() == 1 {
+			return nil, nil // no matching settings
+		}
+		return out, err
+	}
+	out, err := list(true)
+	scoped := err == nil
+	if !scoped { // git < 2.26 has no --show-scope: distrust everything
+		if out, err = list(false); err != nil {
+			return nil, false
+		}
+	}
+	seen := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		name := line
+		if scoped {
+			scope, n, _ := strings.Cut(line, "\t")
+			if scope == "global" || scope == "system" || scope == "command" {
+				continue
+			}
+			name = n
+		}
+		lower := strings.ToLower(name)
+		switch {
+		case name == "":
+		case lower == "core.fsmonitor":
+			args = append(args, "-c", "core.fsmonitor=false")
+		case strings.HasPrefix(lower, "filter."):
+			// filter.<driver>.<key>; the driver name is case-sensitive and
+			// may contain dots.
+			driver := name[len("filter."):strings.LastIndexByte(name, '.')]
+			if strings.Contains(driver, "=") { // can't be written as -c
+				return nil, false
+			}
+			if !seen[driver] {
+				seen[driver] = true
+				for _, k := range []string{"clean", "smudge", "process"} {
+					args = append(args, "-c", "filter."+driver+"."+k+"=")
+				}
+			}
+		}
+	}
+	return args, true
 }
 
 // findGitDir walks up from dir to the repository root. It returns the root
@@ -247,7 +319,7 @@ func findGitDir(dir string) (root, gitDir string) {
 			if fi.IsDir() {
 				return dir, p
 			}
-			if data, err := os.ReadFile(p); err == nil {
+			if data, ok := readSmall(p); ok {
 				if target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: "); ok {
 					if !filepath.IsAbs(target) {
 						target = filepath.Join(dir, target)
@@ -267,8 +339,8 @@ func findGitDir(dir string) (root, gitDir string) {
 // readBranch returns the checked-out branch, or a short commit id when
 // HEAD is detached.
 func readBranch(gitDir string) string {
-	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
-	if err != nil {
+	data, ok := readSmall(filepath.Join(gitDir, "HEAD"))
+	if !ok {
 		return ""
 	}
 	head := strings.TrimSpace(string(data))
@@ -298,6 +370,23 @@ func printable(s string, max int) string {
 		b.WriteRune(r)
 	}
 	return b.String()
+}
+
+// readSmall reads a small regular file. A directory you cd into can hold
+// a FIFO or a huge file named .git or HEAD; reading those must not hang
+// the prompt.
+func readSmall(p string) ([]byte, bool) {
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NONBLOCK, 0) // a FIFO would block in open
+
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 4096))
+	return data, err == nil
 }
 
 func exists(p string) bool {

@@ -560,7 +560,7 @@ func (e *Editor) refresh() {
 	}
 	e.out.WriteString("\r\x1b[J")
 	e.out.WriteString(e.prompt)
-	text := string(e.buf)
+	text := visibleString(e.buf)
 	if e.Highlight != nil {
 		text = e.Highlight(text)
 	}
@@ -572,7 +572,7 @@ func (e *Editor) refresh() {
 		if style == "" {
 			style = "\x1b[2m"
 		}
-		e.out.WriteString(style + displayReplacer.Replace(string(e.suggest)) + "\x1b[0m")
+		e.out.WriteString(style + displayReplacer.Replace(visibleString(e.suggest)) + "\x1b[0m")
 	}
 
 	total := e.promptW + bufWidth(e.buf) + bufWidth(e.suggest)
@@ -623,7 +623,35 @@ func runeCols(r rune) int {
 	if r == '\n' || r == '\t' {
 		return 1
 	}
-	return runewidth.RuneWidth(r)
+	return runewidth.RuneWidth(visibleRune(r))
+}
+
+// visibleRune maps control characters (other than newline and tab, which
+// displayReplacer handles) to printable symbols: ESC is shown as ␛. Text
+// from pastes or file names must never reach the terminal as escape
+// sequences, which could rewrite the screen or set the window title.
+func visibleRune(r rune) rune {
+	switch {
+	case r == '\n' || r == '\t':
+		return r
+	case r < 0x20:
+		return 0x2400 + r // Control Pictures block
+	case r == 0x7f:
+		return 0x2421 // ␡
+	case r >= 0x80 && r < 0xa0: // C1 controls (CSI, OSC, ...)
+		return '?'
+	}
+	return r
+}
+
+// visibleString converts rs one rune for one rune, so highlighting
+// positions still line up.
+func visibleString(rs []rune) string {
+	out := make([]rune, len(rs))
+	for i, r := range rs {
+		out[i] = visibleRune(r)
+	}
+	return string(out)
 }
 
 func bufWidth(rs []rune) int {

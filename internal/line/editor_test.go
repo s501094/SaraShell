@@ -221,3 +221,30 @@ func TestMenuLinesFitWidth(t *testing.T) {
 		}
 	}
 }
+
+// Control characters in the buffer (pastes, completed file names) and in
+// menu entries are drawn as symbols, never sent to the terminal raw.
+func TestControlCharsNotSentRaw(t *testing.T) {
+	e, out := testEditor("")
+	e.prompt, e.promptW = "$ ", 2
+	evil := "\x1b]0;pwned\x07\x1b[2J\u009b31m\x7f"
+	e.Complete = func(string) (int, []Candidate) {
+		return 4, []Candidate{{"x" + evil, "desc" + evil}, {"x2" + evil, ""}}
+	}
+	e.buf = []rune("cat " + evil + " x")
+	e.pos = len(e.buf)
+	e.complete()
+	e.refresh()
+	got := out.String()
+	for _, bad := range []string{"\x1b]", "\x07", "\x1b[2J", "\u009b", "\x7f"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("output contains %q: %q", bad, got)
+		}
+	}
+	if !strings.Contains(got, "␛]0;pwned␇") {
+		t.Errorf("control characters not shown as symbols: %q", got)
+	}
+	if w, want := bufWidth(e.buf), len(e.buf); w != want {
+		t.Errorf("bufWidth = %d, want %d (one column per symbol)", w, want)
+	}
+}

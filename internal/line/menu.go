@@ -94,7 +94,7 @@ func (e *Editor) menuLines(w int) []string {
 	names := make([]string, n)
 	nameW, hasDesc := 0, false
 	for i, c := range m.cands {
-		names[i] = displayName(c.Text)
+		names[i] = visibleString([]rune(displayName(c.Text)))
 		nameW = max(nameW, runewidth.StringWidth(names[i]))
 		hasDesc = hasDesc || c.Desc != ""
 	}
@@ -112,7 +112,7 @@ func (e *Editor) menuLines(w int) []string {
 		first := max(0, m.sel-menuRows+1)
 		for i := first; i < n && i < first+menuRows; i++ {
 			line := item(i, nameW)
-			if d := m.cands[i].Desc; d != "" {
+			if d := visibleString([]rune(m.cands[i].Desc)); d != "" {
 				if room := avail - nameW - 2; room > 3 {
 					line += "  \x1b[2m" + runewidth.Truncate(d, room, "…") + "\x1b[0m"
 				}
