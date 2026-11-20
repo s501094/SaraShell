@@ -3,6 +3,7 @@ package shell
 import (
 	"bufio"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,6 +52,7 @@ func zLoad(path string) []zEntry {
 	defer f.Close()
 	var out []zEntry
 	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 1<<20) // a bad line must not hide the rest (they'd be lost on save)
 	for sc.Scan() {
 		line := sc.Text()
 		// Split from the right: directory names may contain '|'.
@@ -64,7 +66,8 @@ func zLoad(path string) []zEntry {
 		}
 		rank, err1 := strconv.ParseFloat(line[i+1:j], 64)
 		t, err2 := strconv.ParseInt(line[j+1:], 10, 64)
-		if err1 != nil || err2 != nil || rank <= 0 {
+		if err1 != nil || err2 != nil || !(rank > 0) || math.IsInf(rank, 1) { // also NaN
+
 			continue
 		}
 		out = append(out, zEntry{line[:i], rank, t})

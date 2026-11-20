@@ -54,9 +54,29 @@ func Load(path string, max int) *History {
 		for i, l := range h.Lines {
 			enc[i] = encode(l)
 		}
-		os.WriteFile(path, []byte(strings.Join(enc, "\n")+"\n"), 0o600)
+		writeAtomic(path, []byte(strings.Join(enc, "\n")+"\n"))
 	}
 	return h
+}
+
+// writeAtomic replaces path via a temporary file and rename, so a crash or
+// a second shell starting at the same moment never sees a half-written
+// history.
+func writeAtomic(path string, data []byte) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".history-*")
+	if err != nil {
+		return
+	}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Chmod(0o600)
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil || os.Rename(tmp.Name(), path) != nil {
+		os.Remove(tmp.Name())
+	}
 }
 
 // Add records a line, moving an earlier duplicate to the end.
@@ -90,7 +110,7 @@ func (h *History) Add(line string) {
 const multiPrefix = "#sara-ml:"
 
 func encode(line string) string {
-	if !strings.ContainsAny(line, "\n\r") {
+	if !strings.ContainsAny(line, "\n\r") && !strings.HasPrefix(line, multiPrefix) {
 		return line
 	}
 	return multiPrefix + strconv.Quote(line)
