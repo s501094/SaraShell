@@ -60,6 +60,9 @@ func (s *Shell) positional() []string {
 // value goes to child processes); anything else is a shell variable that
 // child processes never see.
 func (s *Shell) setVar(k, v string) {
+	if !validName(k) { // callers validate; this guards the subshell prelude
+		return
+	}
 	if _, exported := os.LookupEnv(k); exported {
 		os.Setenv(k, v)
 		return
@@ -172,7 +175,7 @@ func endsWithSpace(s string) bool   { return s != "" && strings.ContainsRune(" \
 func (s *Shell) arithExpand(expr string) string {
 	v, err := s.arith(expr)
 	if err != nil {
-		s.errorf("$((%s)): %v", expr, err)
+		s.errorf("$((%s)): %v", clip(expr), err)
 		s.expandFailed = true
 		return ""
 	}

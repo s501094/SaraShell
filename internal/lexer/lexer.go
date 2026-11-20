@@ -6,6 +6,7 @@ package lexer
 import (
 	"errors"
 	"strings"
+	"unicode/utf8"
 )
 
 type Kind int
@@ -77,9 +78,9 @@ func (w Word) String() string {
 			b.WriteString("$((" + p.Text + "))")
 		case Cmd:
 			if p.Quoted {
-				b.WriteString(`"$(` + p.Text + `)"`)
+				b.WriteString(`"` + cmdString(p.Text) + `"`)
 			} else {
-				b.WriteString("$(" + p.Text + ")")
+				b.WriteString(cmdString(p.Text))
 			}
 		case Var:
 			if p.Quoted {
@@ -92,14 +93,35 @@ func (w Word) String() string {
 				b.WriteString("'" + strings.ReplaceAll(p.Text, "'", `'\''`) + "'")
 				continue
 			}
-			for _, c := range p.Text {
+			for _, c := range toRunes(p.Text) {
 				if strings.ContainsRune(" \t\n;&|<>()'\"\\$#~", c) {
 					b.WriteByte('\\')
 				}
-				b.WriteRune(c)
+				writeRune(&b, c)
 			}
 		}
 	}
+	return b.String()
+}
+
+// cmdString renders a command substitution. $(...) is used when it lexes
+// back to the same text; otherwise (unbalanced parentheses or quotes, as
+// can come from `...`) backticks with \ ` $ escaped, which always do.
+func cmdString(text string) string {
+	r := toRunes("$(" + text + ")")
+	isArith := len(r) > 3 && r[2] == '(' && matchParen(r, 2) == len(r)-2
+	if matchParen(r, 1) == len(r)-1 && !isArith {
+		return str(r)
+	}
+	var b strings.Builder
+	b.WriteByte('`')
+	for _, c := range toRunes(text) {
+		if c == '\\' || c == '`' || c == '$' {
+			b.WriteByte('\\')
+		}
+		writeRune(&b, c)
+	}
+	b.WriteByte('`')
 	return b.String()
 }
 
@@ -118,7 +140,7 @@ var (
 // Lex splits line into tokens. No expansion happens here.
 func Lex(line string) ([]Token, error) {
 	var (
-		r     = []rune(line)
+		r     = toRunes(line)
 		toks  []Token
 		word  Word
 		start int
@@ -213,7 +235,7 @@ func Lex(line string) ([]Token, error) {
 			if end < 0 {
 				return nil, ErrUnterminated
 			}
-			lit(string(r[i+1:end]), true)
+			lit(str(r[i+1:end]), true)
 			i = end
 		case c == '"':
 			lit("", true)
@@ -221,7 +243,7 @@ func Lex(line string) ([]Token, error) {
 				switch {
 				case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("\"\\$`", r[i+1]):
 					i++
-					lit(string(r[i]), true)
+					lit(str1(r[i]), true)
 				case r[i] == '$' && i+1 < len(r) && r[i+1] == '(':
 					p, end := dollarParen(r, i)
 					if end < 0 {
@@ -246,7 +268,7 @@ func Lex(line string) ([]Token, error) {
 						lit("$", true)
 					}
 				default:
-					lit(string(r[i]), true)
+					lit(str1(r[i]), true)
 				}
 			}
 			if i >= len(r) {
@@ -258,7 +280,7 @@ func Lex(line string) ([]Token, error) {
 				if r[i] == '\n' { // line continuation
 					continue
 				}
-				lit(string(r[i]), true)
+				lit(str1(r[i]), true)
 			}
 		case c == '$' && i+1 < len(r) && r[i+1] == '(':
 			p, end := dollarParen(r, i)
@@ -276,7 +298,7 @@ func Lex(line string) ([]Token, error) {
 				lit("(", false)
 				break
 			}
-			toks = append(toks, Token{Kind: ArithCmd, Text: string(r[i+2 : end-1]), Pos: i, End: end + 1})
+			toks = append(toks, Token{Kind: ArithCmd, Text: str(r[i+2 : end-1]), Pos: i, End: end + 1})
 			i = end
 		case c == '`':
 			text, end := backtick(r, i)
@@ -295,7 +317,7 @@ func Lex(line string) ([]Token, error) {
 		case c == '~' && atStart && (i+1 == len(r) || r[i+1] == '/' || isBreak(r[i+1])):
 			word = append(word, Part{Kind: Tilde})
 		default:
-			lit(string(c), false)
+			lit(str1(c), false)
 		}
 	}
 	flush(len(r))
@@ -310,19 +332,19 @@ func varRef(r []rune, i int) (Part, int, bool) {
 	}
 	switch c := r[j]; {
 	case c == '?' || c == '!' || c == '$' || c == '#' || c == '@' || c == '*' || c >= '0' && c <= '9':
-		return Part{Kind: Var, Text: string(c)}, j + 1, true
+		return Part{Kind: Var, Text: str1(c)}, j + 1, true
 	case c == '{':
 		end := indexRune(r, j+1, '}')
 		if end <= j+1 {
 			return Part{}, 0, false
 		}
-		return Part{Kind: Var, Text: string(r[j+1 : end])}, end + 1, true
+		return Part{Kind: Var, Text: str(r[j+1 : end])}, end + 1, true
 	case isNameStart(c):
 		k := j
 		for k < len(r) && isNameChar(r[k]) {
 			k++
 		}
-		return Part{Kind: Var, Text: string(r[j:k])}, k, true
+		return Part{Kind: Var, Text: str(r[j:k])}, k, true
 	}
 	return Part{}, 0, false
 }
@@ -335,9 +357,9 @@ func dollarParen(r []rune, i int) (Part, int) {
 		return Part{}, -1
 	}
 	if i+2 < len(r) && r[i+2] == '(' && matchParen(r, i+2) == end-1 {
-		return Part{Kind: Arith, Text: string(r[i+3 : end-1])}, end
+		return Part{Kind: Arith, Text: str(r[i+3 : end-1])}, end
 	}
-	return Part{Kind: Cmd, Text: string(r[i+2 : end])}, end
+	return Part{Kind: Cmd, Text: str(r[i+2 : end])}, end
 }
 
 // matchParen returns the index of the ')' closing the '(' at r[open],
@@ -380,11 +402,11 @@ func backtick(r []rune, open int) (string, int) {
 		switch {
 		case r[i] == '\\' && i+1 < len(r) && strings.ContainsRune("`$\\", r[i+1]):
 			i++
-			b.WriteRune(r[i])
+			writeRune(&b, r[i])
 		case r[i] == '`':
 			return b.String(), i
 		default:
-			b.WriteRune(r[i])
+			writeRune(&b, r[i])
 		}
 	}
 	return "", -1
@@ -402,3 +424,40 @@ func indexRune(r []rune, from int, c rune) int {
 func isBreak(c rune) bool     { return strings.ContainsRune(" \t\n;|&<>", c) }
 func isNameStart(c rune) bool { return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 func isNameChar(c rune) bool  { return isNameStart(c) || c >= '0' && c <= '9' }
+
+// The lexer works on runes, but command lines can hold bytes that aren't
+// UTF-8 (Latin-1 file names, binary data in variables). Each such byte is
+// carried as a lone surrogate rune, which real UTF-8 never decodes to, and
+// turned back into the same byte when strings are rebuilt.
+const rawByte = 0xDC00
+
+func toRunes(s string) []rune {
+	out := make([]rune, 0, len(s))
+	for i := 0; i < len(s); {
+		c, n := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && n == 1 {
+			c = rawByte + rune(s[i])
+		}
+		out = append(out, c)
+		i += n
+	}
+	return out
+}
+
+func writeRune(b *strings.Builder, c rune) {
+	if c >= rawByte+0x80 && c <= rawByte+0xff {
+		b.WriteByte(byte(c - rawByte))
+	} else {
+		b.WriteRune(c)
+	}
+}
+
+func str(rs []rune) string {
+	var b strings.Builder
+	for _, c := range rs {
+		writeRune(&b, c)
+	}
+	return b.String()
+}
+
+func str1(c rune) string { return str([]rune{c}) }

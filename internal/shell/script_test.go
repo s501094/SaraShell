@@ -172,3 +172,50 @@ func TestInterruptStopsLoop(t *testing.T) {
 		t.Fatalf("loop ran while interrupted: %q", out)
 	}
 }
+
+// Variable names are written unquoted into subshell scripts: one that
+// isn't a valid identifier must never be created.
+func TestNoInvalidVarNames(t *testing.T) {
+	dir := inTempDir(t)
+	s := New()
+	run(t, s, `: $(( ++${a;touch pwned} + "" )); : $(( ${b;touch pwned}++ + "" )); f() { :; }; f | cat`)
+	if _, err := os.Stat(filepath.Join(dir, "pwned")); err == nil {
+		t.Fatal("command injected through a variable name")
+	}
+	for n := range s.vars {
+		if !validName(n) {
+			t.Errorf("invalid variable name %q", n)
+		}
+	}
+}
+
+// Absurd nesting is an error, not a stack overflow that kills the shell.
+func TestDeepNesting(t *testing.T) {
+	s := New()
+	for _, src := range []string{
+		"echo $((" + strings.Repeat("(", 100000) + "1" + strings.Repeat(")", 100000) + "))",
+		strings.Repeat("{ ", 100000) + "echo x; " + strings.Repeat("}; ", 100000),
+		"f() { " + strings.Repeat("if true; then ", 900) + "f" + strings.Repeat("; fi", 900) + "; }; f",
+	} {
+		out, _, st := run(t, s, src)
+		if st == 0 || out != "" {
+			t.Errorf("nesting %.20q...: status %d, out %q", src, st, out)
+		}
+	}
+	if out, _, _ := run(t, s, "echo $(("+strings.Repeat("(", 500)+"1"+strings.Repeat(")", 500)+"))"); out != "1\n" {
+		t.Errorf("reasonable nesting failed: %q", out)
+	}
+}
+
+// Bytes that aren't UTF-8 (Latin-1 file names, binary data) pass through
+// variables, subshells and functions unchanged.
+func TestNonUTF8Bytes(t *testing.T) {
+	dir := inTempDir(t)
+	name := "caf\xe9"
+	os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644)
+	s := New()
+	out, _, _ := run(t, s, "v=$(ls); f() { echo \"$v\" | cat; }; f | cat; echo caf\xe9* | cat")
+	if want := name + "\n" + name + "\n"; out != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}

@@ -29,7 +29,10 @@ type savedVar struct {
 	inVars, inEnv bool
 }
 
-const maxFuncDepth = 1000
+const (
+	maxFuncDepth = 1000
+	maxExecDepth = 20000 // ~5KB of stack per level; Go's limit is 1GB
+)
 
 // stopping reports whether the current list should stop running commands.
 func (s *Shell) stopping() bool {
@@ -48,6 +51,14 @@ func (s *Shell) runList(l parser.List, src []rune) {
 // runCompound runs a compound command in the shell itself, with its
 // redirections applied to everything inside it.
 func (s *Shell) runCompound(c parser.Command, src []rune) int {
+	// Functions (up to maxFuncDepth calls) can each nest compounds up to
+	// parser.MaxDepth; cap the product so the stack can't overflow.
+	if s.execDepth >= maxExecDepth {
+		s.errorf("commands nested too deeply")
+		return 1
+	}
+	s.execDepth++
+	defer func() { s.execDepth-- }()
 	if len(c.Redirs) > 0 {
 		std := s.base()
 		files, err := s.applyRedirs(c.Redirs, &std)
@@ -115,7 +126,7 @@ func (s *Shell) runCompound(c parser.Command, src []rune) int {
 	case parser.Arith:
 		v, err := s.arith(k.Expr)
 		if err != nil {
-			s.errorf("((%s)): %v", k.Expr, err)
+			s.errorf("((%s)): %v", clip(k.Expr), err)
 			return 1
 		}
 		if v == 0 {

@@ -36,12 +36,15 @@ func (s *Shell) arith(expr string) (int64, error) {
 }
 
 type arithParser struct {
-	s    *Shell
-	src  string
-	pos  int
-	tok  string // current token; "" at end
-	skip int    // >0 while parsing a branch that isn't evaluated
+	s     *Shell
+	src   string
+	pos   int
+	tok   string // current token; "" at end
+	skip  int    // >0 while parsing a branch that isn't evaluated
+	depth int    // nesting of ( and unary operators
 }
+
+const maxArithDepth = 1000 // deeper would risk overflowing the stack
 
 var arithOps = []string{
 	"<<=", ">>=", "**", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
@@ -100,10 +103,10 @@ func varName(tok string) (string, bool) {
 	if strings.HasPrefix(name, "{") && strings.HasSuffix(name, "}") {
 		name = name[1 : len(name)-1]
 	}
-	if name == "" || !(name[0] == '_' || isAlpha(name[0]) || tok[0] == '$') {
-		return "", false
+	if validName(name) || tok[0] == '$' && len(name) == 1 && strings.Contains("0123456789#?$!", name) {
+		return name, true
 	}
-	return name, true
+	return "", false
 }
 
 func (p *arithParser) getVar(name string) (int64, error) {
@@ -124,17 +127,35 @@ func (p *arithParser) setVar(name string, v int64) {
 	}
 }
 
+// parseArithNum reads a decimal, 0x hex or 0 octal integer with an
+// optional sign (C syntax, as in bash; not Go's 1_000, 0b1 or 0o7).
 func parseArithNum(s string) (int64, error) {
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	n, err := strconv.ParseInt(s, 0, 64)
+	digits := s
+	if s != "" && (s[0] == '-' || s[0] == '+') {
+		digits = s[1:]
+	}
+	base := 10
+	switch {
+	case len(digits) > 1 && (digits[:2] == "0x" || digits[:2] == "0X"):
+		base, digits = 16, digits[2:]
+	case len(digits) > 1 && digits[0] == '0':
+		base, digits = 8, digits[1:]
+	}
+	// An explicit base makes ParseUint reject signs, prefixes and "_".
+	u, err := strconv.ParseUint(digits, base, 64)
 	if err != nil {
 		return 0, err
 	}
-	if neg {
-		n = -n
+	if s[0] == '-' {
+		if u > 1<<63 {
+			return 0, strconv.ErrRange
+		}
+		return int64(-u), nil
 	}
-	return n, nil
+	if u > 1<<63-1 {
+		return 0, strconv.ErrRange
+	}
+	return int64(u), nil
 }
 
 func (p *arithParser) expect(tok string) error {
@@ -268,6 +289,10 @@ func (p *arithParser) power() (int64, error) {
 }
 
 func (p *arithParser) unary() (int64, error) {
+	if p.depth++; p.depth > maxArithDepth {
+		return 0, errors.New("expression nested too deeply")
+	}
+	defer func() { p.depth-- }()
 	switch op := p.tok; op {
 	case "+", "-", "!", "~":
 		p.next()
@@ -333,7 +358,7 @@ func (p *arithParser) primary() (int64, error) {
 		return v, p.expect(")")
 	case tok[0] >= '0' && tok[0] <= '9':
 		p.next()
-		n, err := strconv.ParseInt(tok, 0, 64)
+		n, err := parseArithNum(tok)
 		if err != nil {
 			return 0, fmt.Errorf("invalid number `%s'", tok)
 		}
@@ -417,4 +442,12 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// clip shortens an expression for an error message.
+func clip(s string) string {
+	if r := []rune(s); len(r) > 60 {
+		return string(r[:57]) + "..."
+	}
+	return s
 }

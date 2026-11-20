@@ -98,9 +98,16 @@ func Parse(toks []lexer.Token) (List, error) {
 }
 
 type parser struct {
-	toks []lexer.Token
-	i    int
+	toks  []lexer.Token
+	i     int
+	depth int
 }
+
+// MaxDepth limits how deeply commands can nest. Recursing deeper would
+// overflow the stack, and Go aborts the whole process when that happens.
+const MaxDepth = 1000
+
+var ErrTooDeep = errors.New("commands nested too deeply")
 
 func (p *parser) peek() *lexer.Token {
 	if p.i < len(p.toks) {
@@ -221,6 +228,10 @@ func (p *parser) pipeline() (Pipeline, error) {
 }
 
 func (p *parser) command() (Command, error) {
+	if p.depth++; p.depth > MaxDepth {
+		return Command{}, ErrTooDeep
+	}
+	defer func() { p.depth-- }()
 	t := p.peek()
 	if t == nil {
 		return Command{}, ErrIncomplete
@@ -550,10 +561,14 @@ func (c Command) String() string {
 		b.WriteString(c.Compound.String())
 	}
 	for k, w := range c.Words {
+		ws := w.String()
+		if k == 0 && c.Compound == nil && IsReserved(ws) {
+			ws = `\` + ws // a command named "!" or "if" (after a redirect)
+		}
 		if k > 0 {
 			b.WriteByte(' ')
 		}
-		b.WriteString(w.String())
+		b.WriteString(ws)
 	}
 	for _, r := range c.Redirs {
 		b.WriteString(" " + r.Kind.String())

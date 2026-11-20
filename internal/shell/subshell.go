@@ -68,7 +68,9 @@ func (s *Shell) varPrelude() string {
 	}
 	names := make([]string, 0, len(s.vars))
 	for n := range s.vars {
-		names = append(names, n)
+		if validName(n) { // the name is written unquoted into a script
+			names = append(names, n)
+		}
 	}
 	sort.Strings(names)
 	var b strings.Builder

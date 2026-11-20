@@ -70,6 +70,7 @@ type Shell struct {
 	retStatus   int
 	loopDepth   int
 	funcDepth   int
+	execDepth   int                   // compound commands being run, including inside functions
 	locals      []map[string]savedVar // one frame per function call
 	io          stdio                 // base streams; zero fields mean os.Std*
 	interrupted atomic.Bool           // Ctrl+C while running: stop loops
@@ -157,9 +158,13 @@ func (s *Shell) base() stdio {
 }
 
 func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
-	text := strings.TrimSpace(string(src[min(ao.Pos, len(src)):min(ao.End, len(src))]))
+	// The job text is only needed when a job starts; building it eagerly
+	// would copy the whole body at every nesting level and loop pass.
+	text := func() string {
+		return strings.TrimSpace(string(src[min(ao.Pos, len(src)):min(ao.End, len(src))]))
+	}
 	if ao.Background {
-		s.LastStatus = s.launchBackground(ao, text)
+		s.LastStatus = s.launchBackground(ao, text())
 		return
 	}
 	s.LastStatus = s.runNth(ao, 0, text, src)
@@ -174,7 +179,7 @@ func (s *Shell) runAndOr(ao parser.AndOr, src []rune) {
 }
 
 // runNth runs the i'th pipeline of an and-or chain, applying any "!".
-func (s *Shell) runNth(ao parser.AndOr, i int, text string, src []rune) int {
+func (s *Shell) runNth(ao parser.AndOr, i int, text func() string, src []rune) int {
 	st := s.runPipeline(ao.Pipes[i], text, src)
 	if i < len(ao.Bang) && ao.Bang[i] {
 		if st == 0 {
@@ -186,7 +191,7 @@ func (s *Shell) runNth(ao parser.AndOr, i int, text string, src []rune) int {
 }
 
 // runPipeline runs p in the foreground and returns its status.
-func (s *Shell) runPipeline(p parser.Pipeline, text string, src []rune) int {
+func (s *Shell) runPipeline(p parser.Pipeline, text func() string, src []rune) int {
 	// A lone compound command, function or builtin runs in-process so it
 	// can change the shell (cd, variables, ...).
 	if len(p) == 1 {
@@ -225,7 +230,7 @@ func (s *Shell) runPipeline(p parser.Pipeline, text string, src []rune) int {
 			return b(s, args, std)
 		}
 	}
-	return s.waitForeground(s.startJob(p, text, true))
+	return s.waitForeground(s.startJob(p, text(), true))
 }
 
 // expandAliases replaces alias names in command position.
@@ -277,11 +282,18 @@ func (s *Shell) aliasTokens(t lexer.Token, seen map[string]bool) []lexer.Token {
 // RunScript runs commands from r. Lines are joined while a construct is
 // still open (if ... fi, a trailing backslash, an open quote, ...).
 func (s *Shell) RunScript(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	br := bufio.NewReader(r)
 	var pending string
-	for sc.Scan() && !s.Exited && s.flow == flowNone {
-		line := sc.Text()
+	for !s.Exited && s.flow == flowNone {
+		line, err := br.ReadString('\n')
+		if err != nil && line == "" {
+			if err != io.EOF {
+				s.errorf("read error: %v", err)
+				s.LastStatus = 2
+			}
+			break
+		}
+		line = strings.TrimSuffix(line, "\n")
 		if pending != "" {
 			line = pending + "\n" + line
 		}
