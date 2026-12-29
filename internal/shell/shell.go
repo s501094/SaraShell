@@ -17,11 +17,11 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/s501094/sara/internal/fishcomp"
-	"github.com/s501094/sara/internal/history"
-	"github.com/s501094/sara/internal/lexer"
-	"github.com/s501094/sara/internal/parser"
-	"github.com/s501094/sara/internal/theme"
+	"github.com/s501094/SaraShell/internal/fishcomp"
+	"github.com/s501094/SaraShell/internal/history"
+	"github.com/s501094/SaraShell/internal/lexer"
+	"github.com/s501094/SaraShell/internal/parser"
+	"github.com/s501094/SaraShell/internal/theme"
 )
 
 const (

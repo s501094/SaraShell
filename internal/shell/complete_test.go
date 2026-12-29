@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/s501094/sara/internal/fishcomp"
+	"github.com/s501094/SaraShell/internal/fishcomp"
 )
 
 const fakeTool = `

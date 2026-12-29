@@ -3,7 +3,7 @@ package parser
 import (
 	"testing"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 func parse(t *testing.T, in string) (List, error) {

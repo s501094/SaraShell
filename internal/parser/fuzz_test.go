@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 // canonWord renders a word so that equivalent spellings compare equal:

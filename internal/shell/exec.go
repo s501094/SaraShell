@@ -5,7 +5,7 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 // flow is a pending break / continue / return that unwinds lists and loops.

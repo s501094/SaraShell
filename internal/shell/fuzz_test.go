@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 // Arithmetic must never panic or hang, whatever the expression.

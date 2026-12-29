@@ -11,8 +11,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/s501094/sara/internal/lexer"
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/lexer"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 func (s *Shell) lookupVar(name string) string {

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 // CondKind says when an entry applies.

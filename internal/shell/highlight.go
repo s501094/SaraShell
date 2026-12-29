@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 // role is what a character on the command line is, for coloring.

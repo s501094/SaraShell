@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/s501094/sara/internal/fishcomp"
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/fishcomp"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 var subcommands = map[string][]string{

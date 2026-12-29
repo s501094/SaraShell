@@ -15,8 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
-	"github.com/s501094/sara/internal/lexer"
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/lexer"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 // stage is one command of a pipeline: an external process or an in-process

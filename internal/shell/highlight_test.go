@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/s501094/sara/internal/theme"
+	"github.com/s501094/SaraShell/internal/theme"
 )
 
 // roleString encodes roles one letter per rune so expectations line up

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/s501094/sara/internal/parser"
+	"github.com/s501094/SaraShell/internal/parser"
 )
 
 type builtin func(s *Shell, args []string, std stdio) int

@@ -13,10 +13,10 @@ import (
 
 	"golang.org/x/term"
 
-	"github.com/s501094/sara/internal/history"
-	"github.com/s501094/sara/internal/line"
-	"github.com/s501094/sara/internal/shell"
-	"github.com/s501094/sara/internal/theme"
+	"github.com/s501094/SaraShell/internal/history"
+	"github.com/s501094/SaraShell/internal/line"
+	"github.com/s501094/SaraShell/internal/shell"
+	"github.com/s501094/SaraShell/internal/theme"
 )
 
 func main() {

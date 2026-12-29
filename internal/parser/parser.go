@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 // ErrIncomplete means the input ended inside a construct (an open if,

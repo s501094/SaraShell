@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/s501094/sara/internal/lexer"
+	"github.com/s501094/SaraShell/internal/lexer"
 )
 
 // arith evaluates a $((...)) / ((...)) expression with 64-bit integers.

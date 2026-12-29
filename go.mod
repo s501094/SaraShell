@@ -1,4 +1,4 @@
-module github.com/s501094/sara
+module github.com/s501094/SaraShell
 
 go 1.22.2
 

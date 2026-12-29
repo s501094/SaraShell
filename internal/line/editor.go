@@ -18,7 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
-	"github.com/s501094/sara/internal/history"
+	"github.com/s501094/SaraShell/internal/history"
 )
 
 // ErrInterrupt is returned when the user presses Ctrl+C.
