@@ -1,0 +1,57 @@
+# Activates the Python venv this file is in, for sara:
+#     source .venv/bin/activate.sara
+# Undo it with: deactivate
+#
+# It finds the venv from its own location ($SARA_SOURCE), so the same file
+# works when copied into any venv's bin/ folder. sara also uses a built-in
+# copy of it when you source a venv's activate script and the venv has no
+# activate.sara of its own.
+
+deactivate() {
+    # reset old environment variables
+    if [ -n "$_OLD_VIRTUAL_PATH" ]; then
+        export PATH="$_OLD_VIRTUAL_PATH"
+        unset _OLD_VIRTUAL_PATH
+    fi
+    if [ -n "$_OLD_VIRTUAL_PYTHONHOME" ]; then
+        export PYTHONHOME="$_OLD_VIRTUAL_PYTHONHOME"
+        unset _OLD_VIRTUAL_PYTHONHOME
+    fi
+
+    unset VIRTUAL_ENV
+    unset VIRTUAL_ENV_PROMPT
+    if [ "$1" != nondestructive ]; then
+        # Self destruct!
+        unset -f deactivate
+    fi
+}
+
+if [ -z "$SARA_SOURCE" ]; then
+    echo "activate.sara: source this file from sara, don't run it" >&2
+    return 1 2>/dev/null || exit 1
+fi
+
+# unset irrelevant variables
+deactivate nondestructive
+
+# This file is <venv>/bin/activate.sara.
+export VIRTUAL_ENV="$(dirname "$(dirname "$SARA_SOURCE")")"
+
+_OLD_VIRTUAL_PATH="$PATH"
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+
+# The prompt name: pyvenv.cfg's "prompt = ..." (python -m venv --prompt),
+# else the venv folder's name, as Python's own activate scripts do.
+# sara's prompt shows it as "(name)"; VIRTUAL_ENV_DISABLE_PROMPT=1 hides it.
+_venv_prompt="$(sed -n 's/^prompt *= *//p' "$VIRTUAL_ENV/pyvenv.cfg" 2>/dev/null | tr -d "'\"")"
+if [ -z "$_venv_prompt" ]; then
+    _venv_prompt="$(basename "$VIRTUAL_ENV")"
+fi
+export VIRTUAL_ENV_PROMPT="$_venv_prompt"
+unset _venv_prompt
+
+# unset PYTHONHOME if set
+if [ -n "$PYTHONHOME" ]; then
+    _OLD_VIRTUAL_PYTHONHOME="$PYTHONHOME"
+    unset PYTHONHOME
+fi

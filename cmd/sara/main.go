@@ -88,6 +88,7 @@ func interactive(sh *shell.Shell) {
 	if sh.Theme != nil {
 		ed.SuggestionStyle = sh.Theme.Autosuggestion
 	}
+	eioRetries := 0
 	for !sh.Exited {
 		sh.ReapJobs()
 		sh.RefreshCommands()
@@ -100,10 +101,16 @@ func interactive(sh *shell.Shell) {
 		case errors.Is(err, io.EOF):
 			sh.RunLine("exit") // warns once about stopped jobs
 			continue
+		case errors.Is(err, syscall.EIO) && eioRetries < 3 && sh.ReclaimTerminal():
+			// Something left another process group owning the terminal.
+			// Take it back rather than dying; give up if that keeps failing.
+			eioRetries++
+			continue
 		case err != nil:
 			fmt.Fprintln(os.Stderr, "sara:", err)
 			os.Exit(1)
 		}
+		eioRetries = 0
 		// Keep reading while a construct is open (if ... fi, a trailing |).
 		ed.Reprompt = nil // keep the "> " prompt
 		for sh.Incomplete(input) {

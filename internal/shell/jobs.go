@@ -1,10 +1,12 @@
 package shell
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -237,7 +239,19 @@ func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []
 			sys.Ctty = ttyIndex(&files)
 		}
 	}
-	proc, err := os.StartProcess(path, args, &os.ProcAttr{Env: env, Files: files, Sys: sys})
+	attr := &os.ProcAttr{Env: env, Files: files, Sys: sys}
+	proc, err := s.startProcess(path, args, attr)
+	if errors.Is(err, syscall.ENOEXEC) {
+		// A file with no #! line. Like bash, run text files as a sara
+		// script; explain the ones that can't work that way.
+		argv, ok := s.noExecFallback(path, args, std.err)
+		if !ok {
+			closeAll(owned)
+			job.addDone(126)
+			return
+		}
+		proc, err = s.startProcess(argv[0], argv, attr)
+	}
 	closeAll(owned)
 	if err != nil {
 		s.errorf("%s: %v", args[0], unwrapPathErr(err))
@@ -249,6 +263,85 @@ func (s *Shell) startStage(job *Job, args, assigns []string, std stdio, owned []
 	}
 	job.stages = append(job.stages, &stage{pid: proc.Pid})
 	proc.Release() // we reap with wait4 ourselves
+}
+
+// startProcess starts a process. If it fails after the child already put
+// its process group in the foreground (sys.Foreground: e.g. exec says
+// "exec format error"), the terminal belongs to a group that no longer
+// exists; take it back, or the shell's next read of the terminal fails
+// with EIO.
+func (s *Shell) startProcess(path string, argv []string, attr *os.ProcAttr) (*os.Process, error) {
+	proc, err := os.StartProcess(path, argv, attr)
+	if err != nil && s.jobControl && attr.Sys != nil && attr.Sys.Foreground {
+		s.giveTerminal(s.pgid)
+		s.setTermios(s.tmodes)
+	}
+	return proc, err
+}
+
+// noExecFallback handles a file the kernel refused to exec (ENOEXEC).
+// Text files run as sara scripts, like bash runs them as bash scripts; it
+// returns the argv for that. Venv activate scripts, other shells' scripts
+// and binaries for another platform get an explanation instead.
+func (s *Shell) noExecFallback(path string, args []string, errw *os.File) ([]string, bool) {
+	name := args[0]
+	base := filepath.Base(path)
+	if strings.HasPrefix(strings.ToLower(base), "activate") {
+		fmt.Fprintf(errw, "%ssara: %s: activate scripts must be sourced, not run%s\n", red, name, reset)
+		fmt.Fprintf(errw, "  try: source %s\n", activateHint(filepath.Join(filepath.Dir(name), base)))
+		return nil, false
+	}
+	if sh := foreignShell(base); sh != "" {
+		fmt.Fprintf(errw, "%ssara: %s: this is a %s script with no #! line%s\n", red, name, sh, reset)
+		fmt.Fprintf(errw, "  try: %s %s\n", sh, shellQuote(name))
+		return nil, false
+	}
+	if !looksLikeText(path) {
+		s.errorf("%s: cannot execute binary file: exec format error", name)
+		return nil, false
+	}
+	self, err := os.Executable()
+	if err != nil {
+		s.errorf("%s: %v", name, err)
+		return nil, false
+	}
+	// $0 is the script, $1... its arguments.
+	return append([]string{self, "-c", ". " + shellQuote(path), path}, args[1:]...), true
+}
+
+// activateHint names the activate.sara next to an activate script.
+func activateHint(script string) string {
+	return shellQuote(filepath.Join(filepath.Dir(script), "activate.sara"))
+}
+
+// foreignShell names the shell a script is for, from its extension.
+func foreignShell(base string) string {
+	switch strings.ToLower(filepath.Ext(base)) {
+	case ".fish":
+		return "fish"
+	case ".csh":
+		return "csh"
+	case ".ps1":
+		return "pwsh"
+	case ".nu":
+		return "nu"
+	case ".zsh":
+		return "zsh"
+	}
+	return ""
+}
+
+// looksLikeText reports whether a file's start has no NUL bytes, the test
+// bash uses before running a file without #! as a script.
+func looksLikeText(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	return bytes.IndexByte(buf[:n], 0) < 0
 }
 
 // ttyIndex returns the child fd that refers to the terminal, adding the
@@ -537,6 +630,18 @@ func (s *Shell) giveTerminal(pgid int) {
 	unix.PthreadSigmask(unix.SIG_BLOCK, &set, &old)
 	unix.IoctlSetPointerInt(s.ttyFd, unix.TIOCSPGRP, pgid)
 	unix.PthreadSigmask(unix.SIG_SETMASK, &old, nil)
+}
+
+// ReclaimTerminal takes the terminal back for the shell, e.g. after a read
+// failed with EIO because some other process group was left in the
+// foreground. It reports whether it could do anything.
+func (s *Shell) ReclaimTerminal() bool {
+	if !s.jobControl {
+		return false
+	}
+	s.giveTerminal(s.pgid)
+	s.setTermios(s.tmodes)
+	return true
 }
 
 func (s *Shell) getTermios() *unix.Termios {

@@ -41,6 +41,9 @@ func (s *Shell) Complete(before string) (int, []Completion) {
 	switch {
 	case len(words) == 0 && !strings.Contains(partial, "/"):
 		cands = s.commandCandidates(partial)
+	case len(words) == 0:
+		// A path typed as the command, like ./script or /usr/bin/x.
+		cands = plain(s.fileCandidates(partial, false))
 	case words[0] == "cd":
 		cands = plain(s.fileCandidates(partial, true))
 	case words[0] == "z" && !strings.HasPrefix(partial, "-"):

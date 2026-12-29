@@ -42,6 +42,9 @@ func (s *Shell) Prompt() string {
 	}
 	short = printable(short, 1<<20) // a directory name can hold escape sequences
 	var b strings.Builder
+	if v := venvName(); v != "" {
+		fmt.Fprintf(&b, "%s(%s)%s ", dim, printable(v, 256), reset)
+	}
 	fmt.Fprintf(&b, "%s%s%s@%s%s%s:%s%s%s", green, s.userName, reset, blue, s.hostName, reset, yellow, short, reset)
 	if g := s.gitPrompt(cwd, true); g != "" {
 		fmt.Fprintf(&b, " %s(%s)%s", magenta, g, reset)
@@ -55,6 +58,24 @@ func (s *Shell) Prompt() string {
 	}
 	b.WriteString(mark + " ")
 	return b.String()
+}
+
+// venvName is the active Python virtualenv's name, if any: what its
+// activate script put in $VIRTUAL_ENV_PROMPT, else the venv directory's
+// name (the parent's, for the usual ".venv").
+func venvName() string {
+	dir := os.Getenv("VIRTUAL_ENV")
+	if dir == "" || os.Getenv("VIRTUAL_ENV_DISABLE_PROMPT") != "" {
+		return ""
+	}
+	if p := strings.Trim(os.Getenv("VIRTUAL_ENV_PROMPT"), "() "); p != "" {
+		return p
+	}
+	name := filepath.Base(dir)
+	if name == ".venv" || name == "venv" {
+		name = filepath.Base(filepath.Dir(dir))
+	}
+	return name
 }
 
 // SetDuration records how long the last command took, for the prompt and

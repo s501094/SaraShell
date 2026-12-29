@@ -85,3 +85,16 @@ func TestFishRealFilesParse(t *testing.T) {
 	}
 	t.Logf("parsed %d fish completion files", n)
 }
+
+// A path typed as the command used to index an empty word list and panic.
+func TestCompletePathAsCommand(t *testing.T) {
+	inTempDir(t)
+	os.WriteFile(".env.sh", nil, 0o755)
+	s := New()
+	for _, before := range []string{"./.en", "echo hi; ./.en", "if ./.en"} {
+		_, got := s.Complete(before)
+		if strings.Join(texts(got), " ") != "./.env.sh" {
+			t.Errorf("Complete(%q) = %v, want [./.env.sh]", before, texts(got))
+		}
+	}
+}

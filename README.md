@@ -51,6 +51,20 @@ echo 'pwd' | ./sara    # script from stdin
 - **More redirects:** `2>&1`, `>&2`, `&>`, `&>>`
 - `FOO=bar cmd` sets a variable for one command; `FOO=bar` alone sets it
 - Run scripts: `sara script.sh`, or a `#!/path/to/sara` shebang
+- Executable text files with no `#!` line run as sara scripts, like bash.
+  Ones that can't (`activate*`, `*.fish`, binaries for another platform)
+  get an explanation instead of a bare "exec format error"
+- **Python venvs:** `source .venv/bin/activate` (or `activate.fish`, or
+  `activate.sara`) works in any venv; `deactivate` undoes it. sara reads
+  the venv's own `activate.sara` if it has one, else a built-in copy of
+  [`internal/shell/activate.sara`](internal/shell/activate.sara), which
+  finds the venv from its own location and so can be copied into any
+  venv unchanged. The prompt shows `(name)` while a venv is active
+  (`python -m venv --prompt` is honored); set
+  `VIRTUAL_ENV_DISABLE_PROMPT=1` to hide it
+- `$SARA_SOURCE` is the absolute path of the file being sourced, like
+  bash's `$BASH_SOURCE`
+- `unset -f name` removes a function
 - Builtins added: `exec`, `true`, `false`
 - Word movement: Ctrl/Alt+Left/Right, Alt+D, Alt+Backspace
 - Exiting hangs up stopped jobs; closing the terminal hangs up all jobs

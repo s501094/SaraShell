@@ -1,9 +1,12 @@
 package shell
 
 import (
+	_ "embed"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -170,12 +173,54 @@ func builtinExport(s *Shell, args []string, std stdio) int {
 	return status
 }
 
+// builtinUnset removes variables, or functions with -f.
 func builtinUnset(s *Shell, args []string, _ stdio) int {
-	for _, k := range args[1:] {
+	funcs := false
+	args = args[1:]
+	for len(args) > 0 && (args[0] == "-f" || args[0] == "-v") {
+		funcs, args = args[0] == "-f", args[1:]
+	}
+	for _, k := range args {
+		if funcs {
+			delete(s.funcs, k)
+			continue
+		}
 		delete(s.vars, k)
 		os.Unsetenv(k)
 	}
 	return 0
+}
+
+//go:embed activate.sara
+var builtinActivate string
+
+// sourcePath picks what `source name` reads: the file itself, or, for a
+// Python venv's activate scripts (written for bash, fish, csh and
+// PowerShell, which sara can't run), activate.sara from the same folder.
+// If the venv has no activate.sara, body is sara's built-in copy. path is
+// what $SARA_SOURCE is set to.
+func sourcePath(name string, std stdio) (path, body string, ok bool) {
+	base := filepath.Base(name)
+	switch base {
+	case "activate", "activate.fish", "activate.csh", "activate.nu", "Activate.ps1", "activate.sara":
+	default:
+		return name, "", true
+	}
+	alt := filepath.Join(filepath.Dir(name), "activate.sara")
+	if _, err := os.Stat(alt); err == nil {
+		if base != "activate.sara" {
+			fmt.Fprintf(std.err, "%ssara: sourcing %s instead%s\n", dim, alt, reset)
+		}
+		return alt, "", true
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(name), "..", "pyvenv.cfg")); err != nil {
+		if _, err := os.Stat(name); err != nil || base == "activate.sara" {
+			return name, "", true // let open report the error
+		}
+		fmt.Fprintf(std.err, "%ssara: %s is not sara syntax, and there is no %s%s\n", red, name, alt, reset)
+		return "", "", false
+	}
+	return alt, builtinActivate, true
 }
 
 // builtinSet lists shell variables (not exported ones; see export).
@@ -284,19 +329,41 @@ func builtinSource(s *Shell, args []string, std stdio) int {
 		fmt.Fprintf(std.err, "sara: %s: filename argument required\n", args[0])
 		return 2
 	}
-	f, err := os.Open(args[1])
-	if err != nil {
-		fmt.Fprintf(std.err, "%ssara: %s: %v%s\n", red, args[1], unwrapPathErr(err), reset)
+	path, body, ok := sourcePath(args[1], std)
+	if !ok {
 		return 1
 	}
-	defer f.Close()
+	var r io.Reader = strings.NewReader(body)
+	if body == "" {
+		f, err := os.Open(path)
+		if err != nil {
+			fmt.Fprintf(std.err, "%ssara: %s: %v%s\n", red, path, unwrapPathErr(err), reset)
+			return 1
+		}
+		defer f.Close()
+		r = f
+	}
 	if s.sourceDepth >= 64 {
 		fmt.Fprintln(std.err, "sara: source: too deeply nested")
 		return 1
 	}
 	s.sourceDepth++
 	defer func() { s.sourceDepth-- }()
-	s.RunScript(f)
+	// $SARA_SOURCE is the file being sourced, as an absolute path, like
+	// bash's $BASH_SOURCE; a file can find what sits next to it.
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	old, had := s.vars["SARA_SOURCE"]
+	s.vars["SARA_SOURCE"] = path
+	defer func() {
+		if had {
+			s.vars["SARA_SOURCE"] = old
+		} else {
+			delete(s.vars, "SARA_SOURCE")
+		}
+	}()
+	s.RunScript(r)
 	if s.flow == flowReturn && s.funcDepth == 0 {
 		s.flow = flowNone // return ends the sourced file
 		return s.retStatus
