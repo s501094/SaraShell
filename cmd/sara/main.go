@@ -20,25 +20,79 @@ import (
 )
 
 func main() {
+	opts, err := parseArgs(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sara:", err)
+		os.Exit(2)
+	}
 	sh := shell.New()
+	sh.SetArgs(opts.args) // before ~/.sararc, which may read or change them
+	atPrompt := !opts.hasCommand && len(opts.args) == 0 && term.IsTerminal(int(os.Stdin.Fd()))
+	if opts.interactive && !atPrompt { // interactive() loads ~/.sararc itself
+		sh.SourceRC()
+		sh.ClearInterrupt() // Ctrl+C in ~/.sararc must not skip the command
+		if sh.Exited {      // ~/.sararc ran exit
+			os.Exit(sh.Status())
+		}
+	}
 	switch {
-	case len(os.Args) > 2 && os.Args[1] == "-c": // sara -c 'command' [$0 args...]
-		sh.SetArgs(os.Args[3:])
-		sh.RunLine(os.Args[2])
-	case len(os.Args) > 1: // sara script.sh [args...]
-		sh.SetArgs(os.Args[1:])
-		f, err := os.Open(os.Args[1])
+	case opts.hasCommand: // sara -c 'command' [$0 args...]
+		sh.RunLine(opts.command)
+	case len(opts.args) > 0: // sara script.sh [args...]
+		f, err := os.Open(opts.args[0])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "sara:", err)
 			os.Exit(127)
 		}
 		sh.RunScript(f)
-	case !term.IsTerminal(int(os.Stdin.Fd())): // echo 'ls' | sara
+	case !atPrompt: // echo 'ls' | sara
 		sh.RunScript(os.Stdin)
 	default:
 		interactive(sh)
 	}
 	os.Exit(sh.Status())
+}
+
+type options struct {
+	interactive bool
+	hasCommand  bool
+	command     string
+	args        []string // $0 and arguments, or the script and its arguments
+}
+
+// parseArgs reads the options other programs pass to $SHELL, alone or combined
+// (-lc 'command'). -l is accepted and does nothing: sara has no login files.
+func parseArgs(args []string) (options, error) {
+	var opts options
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" || arg == "-" { // both end the options
+			break
+		}
+		if arg == "--login" {
+			continue
+		}
+		for _, flag := range arg[1:] {
+			switch flag {
+			case 'c':
+				opts.hasCommand = true
+			case 'i':
+				opts.interactive = true
+			case 'l':
+			default:
+				return opts, fmt.Errorf("%s: invalid option", arg)
+			}
+		}
+	}
+	if opts.hasCommand {
+		if len(args) == 0 {
+			return opts, errors.New("-c: option requires an argument")
+		}
+		opts.command, args = args[0], args[1:]
+	}
+	opts.args = args
+	return opts, nil
 }
 
 func interactive(sh *shell.Shell) {

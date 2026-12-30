@@ -15,7 +15,8 @@ func (s *Shell) subshellArgv(script string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	argv := []string{self, "-c", s.varPrelude() + script}
+	// "--" keeps a script that starts with "-" from being read as options.
+	argv := []string{self, "-c", "--", s.varPrelude() + script}
 	if len(s.args) > 0 {
 		argv = append(argv, s.args...)
 	} else {

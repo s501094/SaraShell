@@ -10,6 +10,7 @@ go build -o sara ./cmd/sara
 ./sara                 # interactive
 ./sara -c 'ls | wc -l' # one command
 echo 'pwd' | ./sara    # script from stdin
+./sara -lc 'ls'        # -l and -i work too, so sara can be $SHELL
 ```
 
 ## Stage 1 — Basic ✅
